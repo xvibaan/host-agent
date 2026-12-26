@@ -1,6 +1,6 @@
 [package]
 name = "host-agent"
-version = "7.0.0"
+version = "7.1.0"
 edition = "2021"
 authors = ["ViBAAN (xvibaan) <host@vibaan.local>"]
 license-file = "LICENSE"
@@ -16,4 +16,4 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+panic = "unwind"
