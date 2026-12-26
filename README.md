@@ -1,27 +1,23 @@
-# HostAgent v2.0.0 — 10x Edition (by HOST / ViBAAN)
+# HostAgent v3.0.0 — Apex Edition (by HOST / ViBAAN)
 
-Clean-room, zero-dependency (`std`-only), fail-closed autonomous AI agent written in pure Rust, engineered to outperform Python Hermes-style agents across security, speed, auditability, and native ecosystem integration.
+Clean-room, zero-dependency (`std`-only), fail-closed autonomous AI agent in pure Rust — now closing every gap with Hermes Agent while keeping a single tiny static binary and **HOST Custom License v1.0**.
 
-## 10x Upgrades Over Hermes Agent
-1. **Zero External Crates (`std`-only Rust)**: Instant offline compile, tiny static binary, zero supply-chain bloat.
-2. **Native `xvibaan/hostnavik` Browser Engine (`src/browser.rs`)**: Auto-connects to **HostNavik** via MCP JSON-RPC (`HOSTNAVIK_MCP_URL`) or CLI (`HOSTNAVIK_BIN` / `hostnavik` on PATH), with strict SSRF URL guard blocking loopback, RFC-1918, `169.254.169.254`, `file://`, and `javascript:`.
-3. **Zero-Dep HTTPS + Multi-Provider Failover Router (`src/provider.rs`)**: Supports 200+ HTTPS OpenAI-compatible providers (OpenRouter, Groq, Gemini, Nous Portal) via fail-closed `curl` argv transport + native `TcpStream` for local Ollama/vLLM, with circuit-breaker cooldowns and automatic failover.
-4. **Tamper-Evident Hash-Chained `EvidenceLedger` (`src/ledger.rs`)**: Pure-Rust FIPS 180-4 SHA-256 chains every tool call and security verdict (`hostagent ledger verify`).
-5. **Fail-Closed `SnapshotGuard` (`src/snapshot.rs`)**: Automatic SHA-256 pre-edit backup before every `file_write` with verified instant rollback (`hostagent snapshot rollback <id>`).
-6. **Fail-Closed `SecurityGate` (`src/security.rs`)**: Bounded normalization closure (homoglyph, zero-width, bidi, multi-layer `%XX`), structural shell AST checks, `Allow`/`Hold`/`Block`, zero parser differential (`ValidatedCommand`), workspace path confinement, and secret redaction.
-7. **Native Multi-Platform Channels + Authenticated Gateway (`src/channels.rs`, `src/gateway.rs`)**: Outbound connectors for Telegram, Discord, Slack, and WhatsApp (Evolution API) + Bearer-authenticated local HTTP/JSON webhook bridge + persistent cross-platform sessions.
-8. **SHA-256 Pinned Plugin Catalog (`src/plugins.rs`)**: Official/community tiers, digest verification, and revocation registry.
-9. **Built-in Self-Evolution Evaluator (`src/evolve.rs`)**: Held-out regression suite with strict zero-regression promotion gate.
-10. **Parallel Sub-Agents & 5-Field Cron (`src/subagent.rs`, `src/cron.rs`)**: Scoped OS threads for parallel workstreams + ShareGPT trajectory export.
+## What's Inside v3.0.0 Apex Edition
+- **Built-in Desktop UI (`src/desktop.rs`)**: Zero-Electron, zero-Node Obsidian Dark desktop interface (`hostagent desktop --bind 127.0.0.1:8788`) with live Chat, SecurityGate probe, EvidenceLedger verifier, and integrations dashboard — opens directly in `xvibaan/hostnavik` or any browser.
+- **Voice (STT/TTS) & Vision Multimodal (`src/multimodal.rs`)**: Pure-Rust RFC-4648 Base64, magic-byte image validator (PNG/JPEG/WebP/GIF), OpenAI-compatible Vision payloads, offline `whisper-cli` + remote `/audio/transcriptions` STT, and local TTS.
+- **Parallel RL/DPO Batch Trajectory Engine (`src/rl_batch.rs`)**: Multi-threaded batch runner with crash-resumable `checkpoint.jsonl`, trajectory compression, reward scoring, and ShareGPT + DPO (`chosen`/`rejected`) JSONL export.
+- **Built-in First-Party Integrations (`src/integrations.rs`)**: Ready-to-use GitHub, Home Assistant, Spotify, n8n Webhook, Market Quotes (Binance), and `xvibaan/hostnavik` adapters.
+- **Native `xvibaan/hostnavik` Browser (`src/browser.rs`)**: Auto-connects via MCP JSON-RPC (`HOSTNAVIK_MCP_URL`) or CLI (`HOSTNAVIK_BIN`), guarded by strict SSRF validation.
+- **Fail-Closed Core**: `SecurityGate` (bounded normalization closure, `Allow`/`Hold`/`Block`, zero parser differential), pure-Rust SHA-256 `EvidenceLedger`, pre-write `SnapshotGuard` rollback, zero-dep HTTPS `FailoverRouter`, SHA-256 pinned `PluginCatalog`, zero-regression `evolve` evaluator, Telegram/Discord/Slack/WhatsApp connectors, persistent cross-platform sessions, and 5-field cron.
 
-## Build & Verify
+## Build & Run
 ```bash
 RUSTFLAGS="-D warnings" cargo test
 RUSTFLAGS="-D warnings" cargo build --release
 ./target/release/hostagent doctor
-./target/release/hostagent ledger verify
-./target/release/hostagent browser status
-./target/release/hostagent evolve demo
+./target/release/hostagent desktop --bind 127.0.0.1:8788 --offline
+./target/release/hostagent integrations
+./target/release/hostagent batch demo
 ```
 
 ## License

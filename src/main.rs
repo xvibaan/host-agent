@@ -1,20 +1,25 @@
-//! HostAgent v2.0.0 ("10x Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
+//! HostAgent v3.0.0 ("Apex Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
 
 use host_agent::agent::AgentEngine;
 use host_agent::browser::BrowserEngine;
 use host_agent::config::AgentConfig;
 use host_agent::cron::{CronScheduler, CronTime};
+use host_agent::desktop::serve_desktop_ui;
 use host_agent::evolve::{evaluate_candidate, HoldoutCase};
 use host_agent::gateway::serve_webhook_gateway;
+use host_agent::integrations::builtin_integrations;
 use host_agent::ledger::EvidenceLedger;
 use host_agent::memory::MemoryStore;
+use host_agent::multimodal::{build_vision_payload, synthesize_speech, transcribe_audio};
 use host_agent::plugins::PluginCatalog;
 use host_agent::provider::{FailoverRouter, LlmProvider, MockProvider, OpenAiCompatProvider};
+use host_agent::rl_batch::{run_batch_with_checkpoint, BatchTask};
 use host_agent::security::{Decision, SecurityGate};
 use host_agent::skills::SkillRegistry;
 use host_agent::snapshot::SnapshotGuard;
 use std::env;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::process;
 
 fn main() {
@@ -30,7 +35,12 @@ fn main() {
         "setup" => cmd_setup(&cfg),
         "security-check" => cmd_security_check(&cfg, &args[1..]),
         "chat" => cmd_chat(&cfg, &args[1..]),
+        "desktop" => cmd_desktop(&cfg, &args[1..]),
         "browser" => cmd_browser(&args[1..]),
+        "voice" => cmd_voice(&cfg, &args[1..]),
+        "vision" => cmd_vision(&cfg, &args[1..]),
+        "integrations" => cmd_integrations(),
+        "batch" => cmd_batch(&cfg, &args[1..]),
         "ledger" => cmd_ledger(&cfg, &args[1..]),
         "snapshot" => cmd_snapshot(&cfg, &args[1..]),
         "plugins" => cmd_plugins(&cfg, &args[1..]),
@@ -53,14 +63,19 @@ fn main() {
 
 fn print_help() {
     println!(
-        "HostAgent v2.0.0 (10x Edition) — Pure Rust Fail-Closed Autonomous AI Agent by HOST (ViBAAN)\n\
+        "HostAgent v3.0.0 (Apex Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
          License: HOST Custom License v1.0 | Browser: xvibaan/hostnavik\n\n\
          USAGE:\n\
            hostagent doctor\n\
            hostagent setup\n\
-           hostagent security-check <command>\n\
+           hostagent desktop [--bind 127.0.0.1:8788] [--offline]\n\
            hostagent chat [-q <prompt>] [--session <id>] [--offline]\n\
            hostagent browser <open|extract|verify|status> [url]\n\
+           hostagent voice <stt <audio_file> | tts <text> <out.wav>>\n\
+           hostagent vision <image_file> <prompt>\n\
+           hostagent integrations\n\
+           hostagent batch demo\n\
+           hostagent security-check <command>\n\
            hostagent ledger <verify|count>\n\
            hostagent snapshot <list|rollback <id>>\n\
            hostagent plugins <list|verify|revoke <id>>\n\
@@ -89,13 +104,16 @@ fn build_live_router(cfg: &AgentConfig) -> FailoverRouter {
 }
 
 fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
-    println!("=== HostAgent v2.0.0 Doctor ===");
+    println!("=== HostAgent v3.0.0 Apex Doctor ===");
     println!("Agent Name      : {}", cfg.agent_name);
     println!("Home Dir        : {}", cfg.home_dir.display());
     println!("Workspace Dir   : {}", cfg.workspace_dir.display());
     println!("Primary Provider: {} ({})", cfg.provider_base_url, cfg.model);
     println!("Fallback        : {} ({})", cfg.fallback_base_url, cfg.fallback_model);
     println!("Browser Backend : {}", BrowserEngine::discover().backend.label());
+    println!("Desktop UI      : built-in (`hostagent desktop --bind 127.0.0.1:8788`)");
+    println!("Multimodal      : Voice (STT/TTS) + Vision (PNG/JPEG/WebP/GIF)");
+    println!("Integrations    : {} built-in", builtin_integrations().len());
     println!("Telemetry       : {} (enforced off)", cfg.telemetry_enabled);
 
     let mem = MemoryStore::open(cfg.memory_path())?;
@@ -135,7 +153,89 @@ fn cmd_setup(cfg: &AgentConfig) -> Result<(), String> {
     let _ = EvidenceLedger::open(cfg.ledger_path())?;
     let _ = SnapshotGuard::new(cfg.snapshots_dir())?;
     let _ = PluginCatalog::load(cfg.plugins_dir())?;
-    println!("Initialized HostAgent v2.0.0 at {}", cfg_path.display());
+    println!("Initialized HostAgent v3.0.0 Apex at {}", cfg_path.display());
+    Ok(())
+}
+
+fn cmd_desktop(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let bind = args
+        .windows(2)
+        .find(|w| w[0] == "--bind")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "127.0.0.1:8788".to_string());
+    let offline = args.iter().any(|a| a == "--offline");
+    let router = build_live_router(cfg);
+    let mock = MockProvider::new(vec![]);
+    let provider: &dyn LlmProvider = if offline { &mock } else { &router };
+    serve_desktop_ui(&bind, cfg, provider)
+}
+
+fn cmd_voice(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    match args.first().map(|s| s.as_str()) {
+        Some("stt") => {
+            let file = args.get(1).ok_or("usage: hostagent voice stt <audio_file>")?;
+            let remote = if cfg.provider_base_url.starts_with("https://") {
+                Some(cfg.provider_base_url.as_str())
+            } else {
+                None
+            };
+            let text = transcribe_audio(Path::new(file), remote, &cfg.api_key)?;
+            println!("{}", text);
+            Ok(())
+        }
+        Some("tts") => {
+            if args.len() < 3 {
+                return Err("usage: hostagent voice tts <text> <out.wav>".to_string());
+            }
+            let status = synthesize_speech(&args[1], Path::new(&args[2]))?;
+            println!("{}", status);
+            Ok(())
+        }
+        _ => Err("usage: hostagent voice <stt <audio_file> | tts <text> <out.wav>>".to_string()),
+    }
+}
+
+fn cmd_vision(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("usage: hostagent vision <image_file> <prompt>".to_string());
+    }
+    let payload = build_vision_payload(&cfg.model, &args[1], Path::new(&args[0]))?;
+    println!("Prepared Vision payload ({} bytes, validated magic bytes).", payload.len());
+    Ok(())
+}
+
+fn cmd_integrations() -> Result<(), String> {
+    println!("=== Built-in HostAgent v3.0 Integrations ===");
+    for (id, desc) in builtin_integrations() {
+        println!("- {:16} : {}", id, desc);
+    }
+    Ok(())
+}
+
+fn cmd_batch(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    if args.first().map(|s| s.as_str()) != Some("demo") {
+        return Err("usage: hostagent batch demo".to_string());
+    }
+    let mock = MockProvider::new(vec![]);
+    let tasks = vec![
+        BatchTask {
+            id: "b1".to_string(),
+            prompt: "audit rust memory safety".to_string(),
+            expected_keyword: Some("safety".to_string()),
+        },
+        BatchTask {
+            id: "b2".to_string(),
+            prompt: "verify hostnavik ssrf guard".to_string(),
+            expected_keyword: Some("ssrf".to_string()),
+        },
+    ];
+    let ckpt = cfg.trajectories_dir().join("batch_demo_checkpoint.jsonl");
+    let res = run_batch_with_checkpoint(cfg, &mock, &tasks, &ckpt, 4096)?;
+    println!(
+        "Batch RL run complete: {} new trajectories checkpointed to {}",
+        res.len(),
+        ckpt.display()
+    );
     Ok(())
 }
 
@@ -289,7 +389,7 @@ fn cmd_chat(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    println!("HostAgent v2.0 REPL [session={}] (type 'exit' to quit)", session);
+    println!("HostAgent v3.0 Apex REPL [session={}] (type 'exit' to quit)", session);
     let stdin = io::stdin();
     loop {
         print!("you> ");
