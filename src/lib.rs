@@ -30,3 +30,5 @@ pub mod snapshot;
 pub mod subagent;
 pub mod tools;
 pub mod vector_rag;
+pub mod seo;
+pub mod compression;
