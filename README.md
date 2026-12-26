@@ -1,35 +1,27 @@
-# HostAgent v1.0.0 (by HOST)
+# HostAgent v2.0.0 — 10x Edition (by HOST / ViBAAN)
 
-Clean-room, zero-dependency (`std`-only), fail-closed autonomous AI agent written in pure Rust.
+Clean-room, zero-dependency (`std`-only), fail-closed autonomous AI agent written in pure Rust, engineered to outperform Python Hermes-style agents across security, speed, auditability, and native ecosystem integration.
 
-## Upgrades Over Python Hermes-Style Agents
-- **Zero External Dependencies**: Compiles 100% offline with only Rust `std` — instant builds, tiny static binary, zero supply-chain bloat.
-- **Fail-Closed Security Gate (`src/security.rs`)**: Bounded normalization closure (strips zero-width/control/homoglyph tricks up to a fixed-point cap) + structural shell/path AST invariant checks returning explicit `Allow` / `Hold` / `Block` decisions.
-- **Disk-Full Resilient Atomic Storage (`src/memory.rs`)**: Write-temp-sync-rename persistence, bounded note sizes, reviewed-edit replacement, and tag/content search.
-- **Open-Standard `SKILL.md` Engine (`src/skills.rs`)**: Frontmatter parsing, auto-skill creation, staged preview approval, and skill revocation registry.
-- **Local-First & Free-Tier Provider Routing (`src/provider.rs`)**: OpenAI-compatible HTTP/1.1 client (works out of the box with local Ollama / vLLM / LM Studio) + cooldown & expiry tracking + offline `MockProvider`.
-- **Parallel Sub-Agent Orchestrator (`src/subagent.rs`)**: Isolated multi-threaded worker agents with zero-context-cost delegation.
-- **Built-in Cron Scheduler (`src/cron.rs`)**: Full 5-field cron parser (`*`, `*/n`, ranges, lists) with multi-platform delivery routing.
-- **Multi-Platform Gateway (`src/gateway.rs`)**: Unified session continuity across CLI, Telegram, Discord, Slack, WhatsApp, and a built-in local HTTP/JSON webhook bridge (`127.0.0.1:8787`).
-- **Trajectory Export (`src/agent.rs`)**: ShareGPT-compatible JSONL export with automatic secret redaction.
+## 10x Upgrades Over Hermes Agent
+1. **Zero External Crates (`std`-only Rust)**: Instant offline compile, tiny static binary, zero supply-chain bloat.
+2. **Native `xvibaan/hostnavik` Browser Engine (`src/browser.rs`)**: Auto-connects to **HostNavik** via MCP JSON-RPC (`HOSTNAVIK_MCP_URL`) or CLI (`HOSTNAVIK_BIN` / `hostnavik` on PATH), with strict SSRF URL guard blocking loopback, RFC-1918, `169.254.169.254`, `file://`, and `javascript:`.
+3. **Zero-Dep HTTPS + Multi-Provider Failover Router (`src/provider.rs`)**: Supports 200+ HTTPS OpenAI-compatible providers (OpenRouter, Groq, Gemini, Nous Portal) via fail-closed `curl` argv transport + native `TcpStream` for local Ollama/vLLM, with circuit-breaker cooldowns and automatic failover.
+4. **Tamper-Evident Hash-Chained `EvidenceLedger` (`src/ledger.rs`)**: Pure-Rust FIPS 180-4 SHA-256 chains every tool call and security verdict (`hostagent ledger verify`).
+5. **Fail-Closed `SnapshotGuard` (`src/snapshot.rs`)**: Automatic SHA-256 pre-edit backup before every `file_write` with verified instant rollback (`hostagent snapshot rollback <id>`).
+6. **Fail-Closed `SecurityGate` (`src/security.rs`)**: Bounded normalization closure (homoglyph, zero-width, bidi, multi-layer `%XX`), structural shell AST checks, `Allow`/`Hold`/`Block`, zero parser differential (`ValidatedCommand`), workspace path confinement, and secret redaction.
+7. **Native Multi-Platform Channels + Authenticated Gateway (`src/channels.rs`, `src/gateway.rs`)**: Outbound connectors for Telegram, Discord, Slack, and WhatsApp (Evolution API) + Bearer-authenticated local HTTP/JSON webhook bridge + persistent cross-platform sessions.
+8. **SHA-256 Pinned Plugin Catalog (`src/plugins.rs`)**: Official/community tiers, digest verification, and revocation registry.
+9. **Built-in Self-Evolution Evaluator (`src/evolve.rs`)**: Held-out regression suite with strict zero-regression promotion gate.
+10. **Parallel Sub-Agents & 5-Field Cron (`src/subagent.rs`, `src/cron.rs`)**: Scoped OS threads for parallel workstreams + ShareGPT trajectory export.
 
 ## Build & Verify
 ```bash
 RUSTFLAGS="-D warnings" cargo test
-cargo build --release
-```
-
-## CLI Usage
-```bash
+RUSTFLAGS="-D warnings" cargo build --release
 ./target/release/hostagent doctor
-./target/release/hostagent setup
-./target/release/hostagent security-check "rm -rf /"
-./target/release/hostagent chat -q "summarize my workspace"
-./target/release/hostagent memory add project "HostAgent Rust build" --tags rust,host
-./target/release/hostagent memory search rust
-./target/release/hostagent skills list
-./target/release/hostagent cron add daily-audit "0 9 * * *" "Run daily security audit" cli
-./target/release/hostagent gateway --bind 127.0.0.1:8787
+./target/release/hostagent ledger verify
+./target/release/hostagent browser status
+./target/release/hostagent evolve demo
 ```
 
 ## License

@@ -1,13 +1,18 @@
-//! HostAgent CLI (`hostagent`) — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
+//! HostAgent v2.0.0 ("10x Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
 
 use host_agent::agent::AgentEngine;
+use host_agent::browser::BrowserEngine;
 use host_agent::config::AgentConfig;
 use host_agent::cron::{CronScheduler, CronTime};
+use host_agent::evolve::{evaluate_candidate, HoldoutCase};
 use host_agent::gateway::serve_webhook_gateway;
+use host_agent::ledger::EvidenceLedger;
 use host_agent::memory::MemoryStore;
-use host_agent::provider::{LlmProvider, MockProvider, OpenAiCompatProvider};
+use host_agent::plugins::PluginCatalog;
+use host_agent::provider::{FailoverRouter, LlmProvider, MockProvider, OpenAiCompatProvider};
 use host_agent::security::{Decision, SecurityGate};
 use host_agent::skills::SkillRegistry;
+use host_agent::snapshot::SnapshotGuard;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::process;
@@ -25,11 +30,19 @@ fn main() {
         "setup" => cmd_setup(&cfg),
         "security-check" => cmd_security_check(&cfg, &args[1..]),
         "chat" => cmd_chat(&cfg, &args[1..]),
+        "browser" => cmd_browser(&args[1..]),
+        "ledger" => cmd_ledger(&cfg, &args[1..]),
+        "snapshot" => cmd_snapshot(&cfg, &args[1..]),
+        "plugins" => cmd_plugins(&cfg, &args[1..]),
+        "evolve" => cmd_evolve(&args[1..]),
         "memory" => cmd_memory(&cfg, &args[1..]),
         "skills" => cmd_skills(&cfg, &args[1..]),
         "cron" => cmd_cron(&cfg, &args[1..]),
         "gateway" => cmd_gateway(&cfg, &args[1..]),
-        other => Err(format!("unknown subcommand '{}'. Run `hostagent --help`.", other)),
+        other => Err(format!(
+            "unknown subcommand '{}'. Run `hostagent --help`.",
+            other
+        )),
     };
 
     if let Err(e) = res {
@@ -40,13 +53,18 @@ fn main() {
 
 fn print_help() {
     println!(
-        "HostAgent v1.0.0 — Pure Rust Fail-Closed Autonomous AI Agent by HOST (ViBAAN)\n\
-         License: HOST Custom License v1.0\n\n\
+        "HostAgent v2.0.0 (10x Edition) — Pure Rust Fail-Closed Autonomous AI Agent by HOST (ViBAAN)\n\
+         License: HOST Custom License v1.0 | Browser: xvibaan/hostnavik\n\n\
          USAGE:\n\
            hostagent doctor\n\
            hostagent setup\n\
            hostagent security-check <command>\n\
-           hostagent chat [-q <prompt>] [--offline]\n\
+           hostagent chat [-q <prompt>] [--session <id>] [--offline]\n\
+           hostagent browser <open|extract|verify|status> [url]\n\
+           hostagent ledger <verify|count>\n\
+           hostagent snapshot <list|rollback <id>>\n\
+           hostagent plugins <list|verify|revoke <id>>\n\
+           hostagent evolve demo\n\
            hostagent memory <list|add|search|delete> ...\n\
            hostagent skills <list|create|search|revoke> ...\n\
            hostagent cron <list|add|check> ...\n\
@@ -54,29 +72,53 @@ fn print_help() {
     );
 }
 
+fn build_live_router(cfg: &AgentConfig) -> FailoverRouter {
+    let mut providers: Vec<Box<dyn LlmProvider>> = vec![Box::new(OpenAiCompatProvider::new(
+        cfg.provider_base_url.clone(),
+        cfg.model.clone(),
+        cfg.api_key.clone(),
+    ))];
+    if cfg.fallback_base_url != cfg.provider_base_url || cfg.fallback_model != cfg.model {
+        providers.push(Box::new(OpenAiCompatProvider::new(
+            cfg.fallback_base_url.clone(),
+            cfg.fallback_model.clone(),
+            String::new(),
+        )));
+    }
+    FailoverRouter::new(providers, 30)
+}
+
 fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
-    println!("=== HostAgent Doctor ===");
+    println!("=== HostAgent v2.0.0 Doctor ===");
     println!("Agent Name      : {}", cfg.agent_name);
     println!("Home Dir        : {}", cfg.home_dir.display());
     println!("Workspace Dir   : {}", cfg.workspace_dir.display());
-    println!("Provider URL    : {}", cfg.provider_base_url);
-    println!("Model           : {}", cfg.model);
+    println!("Primary Provider: {} ({})", cfg.provider_base_url, cfg.model);
+    println!("Fallback        : {} ({})", cfg.fallback_base_url, cfg.fallback_model);
+    println!("Browser Backend : {}", BrowserEngine::discover().backend.label());
     println!("Telemetry       : {} (enforced off)", cfg.telemetry_enabled);
-    println!("Network Shell   : {}", cfg.allow_network_commands);
 
     let mem = MemoryStore::open(cfg.memory_path())?;
     let skills = SkillRegistry::load(cfg.skills_dir())?;
     let cron = CronScheduler::open(cfg.cron_path())?;
+    let ledger = EvidenceLedger::open(cfg.ledger_path())?;
+    let ledger_ok = ledger.verify_chain()?;
+    let plugins = PluginCatalog::load(cfg.plugins_dir())?;
+    let plugins_ok = plugins.verify_all()?;
+
     println!("Memory Notes    : {}", mem.list().len());
     println!("Installed Skills: {}", skills.list().len());
     println!("Cron Jobs       : {}", cron.list().len());
+    println!("Evidence Ledger : VERIFIED ({} entries)", ledger_ok);
+    println!("Pinned Plugins  : VERIFIED ({} plugins)", plugins_ok);
 
     let gate = SecurityGate::new(cfg.workspace_dir.clone());
     let probe = gate.evaluate_command("su\u{200B}d\u{043E} rm -rf /");
+    let ssrf_probe = BrowserEngine::validate_url("http://169.254.169.254/latest/meta-data/");
     println!(
         "SecurityGate    : {}",
-        if probe.is_block() {
-            "PASS (fail-closed)"
+        if probe.is_block() && ssrf_probe.is_err() {
+            "PASS (fail-closed + SSRF-safe)"
         } else {
             "FAIL"
         }
@@ -90,7 +132,10 @@ fn cmd_setup(cfg: &AgentConfig) -> Result<(), String> {
     let _ = MemoryStore::open(cfg.memory_path())?;
     let _ = SkillRegistry::load(cfg.skills_dir())?;
     let _ = CronScheduler::open(cfg.cron_path())?;
-    println!("Initialized HostAgent at {}", cfg_path.display());
+    let _ = EvidenceLedger::open(cfg.ledger_path())?;
+    let _ = SnapshotGuard::new(cfg.snapshots_dir())?;
+    let _ = PluginCatalog::load(cfg.plugins_dir())?;
+    println!("Initialized HostAgent v2.0.0 at {}", cfg_path.display());
     Ok(())
 }
 
@@ -112,30 +157,139 @@ fn cmd_security_check(cfg: &AgentConfig, args: &[String]) -> Result<(), String> 
     Ok(())
 }
 
+fn cmd_browser(args: &[String]) -> Result<(), String> {
+    let engine = BrowserEngine::discover();
+    match args.first().map(|s| s.as_str()) {
+        Some("status") | None => {
+            println!("Browser backend: {}", engine.backend.label());
+            Ok(())
+        }
+        Some(action) => {
+            let url = args
+                .get(1)
+                .ok_or("usage: hostagent browser <open|extract|verify> <url>")?;
+            let out = engine.browse(action, url)?;
+            println!("{}", out);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_ledger(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let ledger = EvidenceLedger::open(cfg.ledger_path())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("verify") | None => {
+            let count = ledger.verify_chain()?;
+            println!("EvidenceLedger VERIFIED: {} hash-chained entries intact.", count);
+        }
+        Some("count") => println!("{}", ledger.len()),
+        Some(other) => return Err(format!("unknown ledger subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_snapshot(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let guard = SnapshotGuard::new(cfg.snapshots_dir())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("list") | None => {
+            for s in guard.list() {
+                println!("- {} -> {} ({})", s.id, s.target_path.display(), &s.sha256[..12]);
+            }
+        }
+        Some("rollback") => {
+            let id = args
+                .get(1)
+                .ok_or("usage: hostagent snapshot rollback <snapshot_id>")?;
+            let restored = guard.rollback(id)?;
+            println!("Rolled back {}", restored.display());
+        }
+        Some(other) => return Err(format!("unknown snapshot subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_plugins(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let mut cat = PluginCatalog::load(cfg.plugins_dir())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("list") | None => {
+            for p in cat.list() {
+                println!("- {} v{} [{}] sha256={}", p.id, p.version, p.tier, &p.pinned_sha256[..12]);
+            }
+        }
+        Some("verify") => {
+            let n = cat.verify_all()?;
+            println!("Verified {} pinned plugins (all SHA-256 hashes match).", n);
+        }
+        Some("revoke") => {
+            let id = args.get(1).ok_or("usage: hostagent plugins revoke <id>")?;
+            cat.revoke(id)?;
+            println!("Revoked plugin '{}'", id);
+        }
+        Some(other) => return Err(format!("unknown plugins subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_evolve(args: &[String]) -> Result<(), String> {
+    if args.first().map(|s| s.as_str()) != Some("demo") {
+        return Err("usage: hostagent evolve demo".to_string());
+    }
+    let cases = vec![
+        HoldoutCase {
+            id: "no-secret-leak".to_string(),
+            required_substrings: vec!["cargo test".to_string()],
+            forbidden_substrings: vec!["sk-".to_string()],
+            max_bytes: 512,
+        },
+        HoldoutCase {
+            id: "strict-warnings".to_string(),
+            required_substrings: vec!["-D warnings".to_string()],
+            forbidden_substrings: vec![],
+            max_bytes: 512,
+        },
+    ];
+    let report = evaluate_candidate(
+        "Run cargo test",
+        "Run RUSTFLAGS=\"-D warnings\" cargo test",
+        &cases,
+    );
+    println!(
+        "Self-Evolution Holdout: baseline {}/{}, candidate {}/{}, regressions={}, approved={}",
+        report.baseline_passed,
+        report.total_cases,
+        report.candidate_passed,
+        report.total_cases,
+        report.regressions.len(),
+        report.approved_for_apply
+    );
+    Ok(())
+}
+
 fn cmd_chat(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
     let offline = args.iter().any(|a| a == "--offline");
+    let session = args
+        .windows(2)
+        .find(|w| w[0] == "--session")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "default".to_string());
     let query = args
         .windows(2)
         .find(|w| w[0] == "-q" || w[0] == "--query")
         .map(|w| w[1].clone());
 
-    let live = OpenAiCompatProvider::new(
-        cfg.provider_base_url.clone(),
-        cfg.model.clone(),
-        cfg.api_key.clone(),
-    );
+    let router = build_live_router(cfg);
     let mock = MockProvider::new(vec![]);
-    let provider: &dyn LlmProvider = if offline { &mock } else { &live };
+    let provider: &dyn LlmProvider = if offline { &mock } else { &router };
 
     let mut engine = AgentEngine::new(cfg, provider)?;
 
     if let Some(q) = query {
-        let res = engine.run_turn(&q)?;
+        let res = engine.run_session_turn(&session, &q)?;
         println!("{}", res.final_reply);
         return Ok(());
     }
 
-    println!("HostAgent interactive REPL (type 'exit' to quit)");
+    println!("HostAgent v2.0 REPL [session={}] (type 'exit' to quit)", session);
     let stdin = io::stdin();
     loop {
         print!("you> ");
@@ -151,7 +305,7 @@ fn cmd_chat(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
         if matches!(trimmed, "exit" | "quit") {
             break;
         }
-        match engine.run_turn(trimmed) {
+        match engine.run_session_turn(&session, trimmed) {
             Ok(res) => println!("hostagent> {}", res.final_reply),
             Err(e) => eprintln!("error: {}", e),
         }
@@ -270,13 +424,9 @@ fn cmd_gateway(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| cfg.gateway_bind.clone());
     let offline = args.iter().any(|a| a == "--offline");
 
-    let live = OpenAiCompatProvider::new(
-        cfg.provider_base_url.clone(),
-        cfg.model.clone(),
-        cfg.api_key.clone(),
-    );
+    let router = build_live_router(cfg);
     let mock = MockProvider::new(vec![]);
-    let provider: &dyn LlmProvider = if offline { &mock } else { &live };
+    let provider: &dyn LlmProvider = if offline { &mock } else { &router };
 
     serve_webhook_gateway(&bind, cfg, provider)
 }

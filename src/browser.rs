@@ -1,9 +1,11 @@
-//! Multi-Engine Browser & Web Automation Router:
-//! 1. `xvibaan/hostnavik` (MCP JSON-RPC `HOSTNAVIK_MCP_URL` or CLI `HOSTNAVIK_BIN` / `hostnavik`) — #1 default
-//! 2. **Playwright** (`PLAYWRIGHT_BIN` / `playwright` / `npx playwright`) — Chromium/Firefox/WebKit automation
-//! 3. SSRF-hardened read-only `curl` fetch fallback
+//! Browser & Web Automation Engine wired to `xvibaan/hostnavik` (HostNavik pure-Rust browser).
 //!
-//! Every engine is protected by the exact same fail-closed SSRF URL validator.
+//! Routing priority:
+//! 1. `xvibaan/hostnavik` MCP HTTP endpoint (`HOSTNAVIK_MCP_URL`, e.g. `http://127.0.0.1:9222/mcp`)
+//!    — invokes HostNavik's 20-tool MCP server directly over JSON-RPC.
+//! 2. `xvibaan/hostnavik` local binary (`HOSTNAVIK_BIN` env or `hostnavik` on PATH)
+//!    — delegates `open`, `extract`, `verify`, `screenshot`, `click`, `type` directly to HostNavik.
+//! 3. SSRF-hardened read-only `curl` fetch fallback (when HostNavik is not installed yet).
 
 use crate::json::JsonValue;
 use crate::security::redact_secrets;
@@ -17,8 +19,6 @@ pub const HOSTNAVIK_REPO: &str = "https://github.com/xvibaan/hostnavik";
 pub enum BrowserBackend {
     HostNavikMcp(String),
     HostNavikCli(PathBuf),
-    PlaywrightCli(PathBuf),
-    PlaywrightNpx(PathBuf),
     CurlReadOnly,
 }
 
@@ -27,12 +27,9 @@ impl BrowserBackend {
         match self {
             BrowserBackend::HostNavikMcp(url) => format!("xvibaan/hostnavik MCP ({})", url),
             BrowserBackend::HostNavikCli(p) => format!("xvibaan/hostnavik CLI ({})", p.display()),
-            BrowserBackend::PlaywrightCli(p) => format!("Playwright CLI ({})", p.display()),
-            BrowserBackend::PlaywrightNpx(p) => format!("Playwright via npx ({})", p.display()),
-            BrowserBackend::CurlReadOnly => format!(
-                "curl-readonly-fallback (install {} or Playwright)",
-                HOSTNAVIK_REPO
-            ),
+            BrowserBackend::CurlReadOnly => {
+                format!("curl-readonly-fallback (install {} for full HostNavik)", HOSTNAVIK_REPO)
+            }
         }
     }
 }
@@ -43,91 +40,37 @@ pub struct BrowserEngine {
 }
 
 impl BrowserEngine {
-    /// Auto-discovers in priority order: `xvibaan/hostnavik` -> `Playwright` -> read-only `curl`.
+    /// Auto-discovers `xvibaan/hostnavik` (MCP server first, then CLI binary), falling back
+    /// to SSRF-hardened read-only `curl`.
     pub fn discover() -> Self {
-        if let Some(b) = Self::discover_hostnavik() {
-            return Self { backend: b };
-        }
-        if let Some(b) = Self::discover_playwright() {
-            return Self { backend: b };
-        }
-        Self {
-            backend: BrowserBackend::CurlReadOnly,
-        }
-    }
-
-    /// Explicitly selects an engine: `"auto"`, `"hostnavik"`, `"playwright"`, or `"curl"`.
-    pub fn select(engine_name: &str) -> Result<Self, String> {
-        match engine_name.trim().to_ascii_lowercase().as_str() {
-            "auto" | "" => Ok(Self::discover()),
-            "hostnavik" => Self::discover_hostnavik()
-                .map(|b| Self { backend: b })
-                .ok_or_else(|| {
-                    format!(
-                        "HostNavik not found on PATH (set HOSTNAVIK_BIN or HOSTNAVIK_MCP_URL; repo: {})",
-                        HOSTNAVIK_REPO
-                    )
-                }),
-            "playwright" => Self::discover_playwright()
-                .map(|b| Self { backend: b })
-                .ok_or_else(|| {
-                    "Playwright not found on PATH (install `playwright` or Node `npx playwright`, or set PLAYWRIGHT_BIN)"
-                        .to_string()
-                }),
-            "curl" => Ok(Self {
-                backend: BrowserBackend::CurlReadOnly,
-            }),
-            other => Err(format!(
-                "unknown browser engine '{}' (expected auto|hostnavik|playwright|curl)",
-                other
-            )),
-        }
-    }
-
-    pub fn discover_hostnavik() -> Option<BrowserBackend> {
         if let Ok(mcp_url) = std::env::var("HOSTNAVIK_MCP_URL") {
             let trimmed = mcp_url.trim();
             if !trimmed.is_empty()
                 && (trimmed.starts_with("http://127.0.0.1")
                     || trimmed.starts_with("http://localhost"))
             {
-                return Some(BrowserBackend::HostNavikMcp(trimmed.to_string()));
+                return Self {
+                    backend: BrowserBackend::HostNavikMcp(trimmed.to_string()),
+                };
             }
         }
-        find_binary("HOSTNAVIK_BIN", "hostnavik").map(BrowserBackend::HostNavikCli)
-    }
-
-    pub fn discover_playwright() -> Option<BrowserBackend> {
-        if let Some(p) = find_binary("PLAYWRIGHT_BIN", "playwright") {
-            return Some(BrowserBackend::PlaywrightCli(p));
+        if let Some(p) = find_binary("HOSTNAVIK_BIN", "hostnavik") {
+            return Self {
+                backend: BrowserBackend::HostNavikCli(p),
+            };
         }
-        find_binary("NPX_BIN", "npx").map(BrowserBackend::PlaywrightNpx)
+        Self {
+            backend: BrowserBackend::CurlReadOnly,
+        }
     }
 
     pub fn with_backend(backend: BrowserBackend) -> Self {
         Self { backend }
     }
 
-    /// Lists status of all supported browser engines.
-    pub fn all_engines_status() -> Vec<(&'static str, String)> {
-        vec![
-            (
-                "hostnavik",
-                Self::discover_hostnavik()
-                    .map(|b| format!("READY ({})", b.label()))
-                    .unwrap_or_else(|| format!("NOT INSTALLED ({})", HOSTNAVIK_REPO)),
-            ),
-            (
-                "playwright",
-                Self::discover_playwright()
-                    .map(|b| format!("READY ({})", b.label()))
-                    .unwrap_or_else(|| "NOT INSTALLED (`npm i -D playwright` / `pip install playwright`)".to_string()),
-            ),
-            ("curl", "READY (SSRF-guarded read-only fallback)".to_string()),
-        ]
-    }
-
     /// Strict SSRF URL guard: allows only public `http://` or `https://` targets.
+    /// Blocks `file://`, `gopher://`, `javascript:`, loopback, RFC-1918 private nets,
+    /// and cloud metadata endpoints (`169.254.169.254`).
     pub fn validate_url(raw_url: &str) -> Result<String, String> {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -194,35 +137,7 @@ impl BrowserEngine {
         JsonValue::Object(rpc).to_compact_string()
     }
 
-    /// Builds deterministic Playwright CLI argv for `screenshot`, `pdf`, `open`, or `extract`.
-    pub fn build_playwright_args(action: &str, url: &str) -> Result<Vec<String>, String> {
-        let clean_url = Self::validate_url(url)?;
-        match action {
-            "screenshot" => Ok(vec![
-                "screenshot".to_string(),
-                "--browser=chromium".to_string(),
-                clean_url,
-                "hostagent_screenshot.png".to_string(),
-            ]),
-            "pdf" => Ok(vec![
-                "pdf".to_string(),
-                "--browser=chromium".to_string(),
-                clean_url,
-                "hostagent_page.pdf".to_string(),
-            ]),
-            "open" | "verify" => Ok(vec![
-                "open".to_string(),
-                "--browser=chromium".to_string(),
-                clean_url,
-            ]),
-            other => Err(format!(
-                "Playwright CLI supports open|verify|screenshot|pdf (got '{}')",
-                other
-            )),
-        }
-    }
-
-    /// Executes a browser action via `xvibaan/hostnavik`, `Playwright`, or read-only `curl`.
+    /// Runs a browser action (`open`, `extract`, `verify`, `screenshot`, etc.) via `xvibaan/hostnavik`.
     pub fn browse(&self, action: &str, raw_url: &str) -> Result<String, String> {
         let url = Self::validate_url(raw_url)?;
         match &self.backend {
@@ -257,27 +172,10 @@ impl BrowserEngine {
                     })?;
                 format_cmd_output("xvibaan/hostnavik", out)
             }
-            BrowserBackend::PlaywrightCli(bin) => {
-                let pw_args = Self::build_playwright_args(action, &url)?;
-                let out = Command::new(bin)
-                    .args(&pw_args)
-                    .output()
-                    .map_err(|e| format!("failed to invoke Playwright CLI: {}", e))?;
-                format_cmd_output("playwright-cli", out)
-            }
-            BrowserBackend::PlaywrightNpx(npx_bin) => {
-                let mut pw_args = vec!["--no-install".to_string(), "playwright".to_string()];
-                pw_args.extend(Self::build_playwright_args(action, &url)?);
-                let out = Command::new(npx_bin)
-                    .args(&pw_args)
-                    .output()
-                    .map_err(|e| format!("failed to invoke Playwright via npx: {}", e))?;
-                format_cmd_output("playwright-npx", out)
-            }
             BrowserBackend::CurlReadOnly => {
                 if !matches!(action, "open" | "extract" | "fetch" | "verify") {
                     return Err(format!(
-                        "action '{}' requires xvibaan/hostnavik ({}) or Playwright on PATH",
+                        "action '{}' requires xvibaan/hostnavik ({}) binary on PATH or HOSTNAVIK_MCP_URL",
                         action, HOSTNAVIK_REPO
                     ));
                 }
@@ -379,23 +277,20 @@ mod tests {
         assert!(BrowserEngine::validate_url("https://github.com/xvibaan/hostnavik").is_ok());
         assert!(BrowserEngine::validate_url("http://127.0.0.1:8080/admin").is_err());
         assert!(BrowserEngine::validate_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(BrowserEngine::validate_url("http://192.168.1.1/").is_err());
+        assert!(BrowserEngine::validate_url("http://[::1]/").is_err());
         assert!(BrowserEngine::validate_url("file:///etc/passwd").is_err());
+        assert!(BrowserEngine::validate_url("javascript:alert(1)").is_err());
+        assert!(BrowserEngine::validate_url("https://user:pass@example.com").is_err());
     }
 
     #[test]
-    fn builds_hostnavik_mcp_and_playwright_args() {
+    fn builds_valid_hostnavik_mcp_jsonrpc() {
         let payload = BrowserEngine::build_hostnavik_mcp_payload(
             "extract",
             "https://github.com/xvibaan/hostnavik",
         );
+        assert!(payload.contains("\"jsonrpc\":\"2.0\""));
         assert!(payload.contains("\"hostnavik_extract\""));
-
-        let pw = BrowserEngine::build_playwright_args(
-            "screenshot",
-            "https://example.com",
-        )
-        .expect("playwright args");
-        assert_eq!(pw[0], "screenshot");
-        assert!(BrowserEngine::build_playwright_args("screenshot", "http://127.0.0.1").is_err());
     }
 }
