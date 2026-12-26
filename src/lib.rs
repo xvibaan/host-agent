@@ -1,9 +1,11 @@
-//! HostAgent v3.0.0 ("Apex Edition") — Pure Rust, zero-dependency, fail-closed autonomous AI agent.
+//! HostAgent v4.0.0 ("Ultra Edition") — Pure Rust, zero-dependency, fail-closed autonomous AI agent.
 //! Copyright (c) 2026 HOST (ViBAAN / xvibaan). Licensed under HOST Custom License v1.0.
 
 pub mod agent;
+pub mod bots;
 pub mod browser;
 pub mod channels;
+pub mod community_catalog;
 pub mod config;
 pub mod cron;
 pub mod desktop;

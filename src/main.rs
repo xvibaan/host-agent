@@ -1,7 +1,12 @@
-//! HostAgent v3.0.0 ("Apex Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
+//! HostAgent v4.0.0 ("Ultra Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
 
 use host_agent::agent::AgentEngine;
+use host_agent::bots::{native_bots_status, run_telegram_polling_bot};
 use host_agent::browser::BrowserEngine;
+use host_agent::community_catalog::{
+    catalog_count, find_community_plugin, install_from_community, search_community,
+    CommunitySourceRegistry,
+};
 use host_agent::config::AgentConfig;
 use host_agent::cron::{CronScheduler, CronTime};
 use host_agent::desktop::serve_desktop_ui;
@@ -37,6 +42,8 @@ fn main() {
         "chat" => cmd_chat(&cfg, &args[1..]),
         "desktop" => cmd_desktop(&cfg, &args[1..]),
         "browser" => cmd_browser(&args[1..]),
+        "community" => cmd_community(&cfg, &args[1..]),
+        "bots" => cmd_bots(&cfg, &args[1..]),
         "voice" => cmd_voice(&cfg, &args[1..]),
         "vision" => cmd_vision(&cfg, &args[1..]),
         "integrations" => cmd_integrations(),
@@ -63,14 +70,16 @@ fn main() {
 
 fn print_help() {
     println!(
-        "HostAgent v3.0.0 (Apex Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
-         License: HOST Custom License v1.0 | Browser: xvibaan/hostnavik\n\n\
+        "HostAgent v4.0.0 (Ultra Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
+         License: HOST Custom License v1.0 | Browsers: xvibaan/hostnavik + Playwright\n\n\
          USAGE:\n\
            hostagent doctor\n\
            hostagent setup\n\
            hostagent desktop [--bind 127.0.0.1:8788] [--offline]\n\
            hostagent chat [-q <prompt>] [--session <id>] [--offline]\n\
-           hostagent browser <open|extract|verify|status> [url]\n\
+           hostagent browser <status | [--engine hostnavik|playwright|auto] <open|extract|screenshot|pdf|verify> <url>>\n\
+           hostagent community <search [query] | info <id> | install <id> | add-source <name> <https_url> | sources>\n\
+           hostagent bots <status | run telegram [--allow <id1,id2>] [--offline]>\n\
            hostagent voice <stt <audio_file> | tts <text> <out.wav>>\n\
            hostagent vision <image_file> <prompt>\n\
            hostagent integrations\n\
@@ -104,17 +113,16 @@ fn build_live_router(cfg: &AgentConfig) -> FailoverRouter {
 }
 
 fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
-    println!("=== HostAgent v3.0.0 Apex Doctor ===");
-    println!("Agent Name      : {}", cfg.agent_name);
-    println!("Home Dir        : {}", cfg.home_dir.display());
-    println!("Workspace Dir   : {}", cfg.workspace_dir.display());
-    println!("Primary Provider: {} ({})", cfg.provider_base_url, cfg.model);
-    println!("Fallback        : {} ({})", cfg.fallback_base_url, cfg.fallback_model);
-    println!("Browser Backend : {}", BrowserEngine::discover().backend.label());
-    println!("Desktop UI      : built-in (`hostagent desktop --bind 127.0.0.1:8788`)");
-    println!("Multimodal      : Voice (STT/TTS) + Vision (PNG/JPEG/WebP/GIF)");
-    println!("Integrations    : {} built-in", builtin_integrations().len());
-    println!("Telemetry       : {} (enforced off)", cfg.telemetry_enabled);
+    println!("=== HostAgent v4.0.0 Ultra Doctor ===");
+    println!("Agent Name        : {}", cfg.agent_name);
+    println!("Home Dir          : {}", cfg.home_dir.display());
+    println!("Primary Provider  : {} ({})", cfg.provider_base_url, cfg.model);
+    println!("Fallback          : {} ({})", cfg.fallback_base_url, cfg.fallback_model);
+    println!("Active Browser    : {}", BrowserEngine::discover().backend.label());
+    println!("Community Catalog : {} curated plugins (12 categories)", catalog_count());
+    println!("Native Bots       : 5 runtimes (Telegram, Discord, Slack, WhatsApp, Signal)");
+    println!("Desktop UI        : built-in (`hostagent desktop --bind 127.0.0.1:8788`)");
+    println!("Telemetry         : {} (enforced off)", cfg.telemetry_enabled);
 
     let mem = MemoryStore::open(cfg.memory_path())?;
     let skills = SkillRegistry::load(cfg.skills_dir())?;
@@ -124,17 +132,17 @@ fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
     let plugins = PluginCatalog::load(cfg.plugins_dir())?;
     let plugins_ok = plugins.verify_all()?;
 
-    println!("Memory Notes    : {}", mem.list().len());
-    println!("Installed Skills: {}", skills.list().len());
-    println!("Cron Jobs       : {}", cron.list().len());
-    println!("Evidence Ledger : VERIFIED ({} entries)", ledger_ok);
-    println!("Pinned Plugins  : VERIFIED ({} plugins)", plugins_ok);
+    println!("Memory Notes      : {}", mem.list().len());
+    println!("Installed Skills  : {}", skills.list().len());
+    println!("Cron Jobs         : {}", cron.list().len());
+    println!("Evidence Ledger   : VERIFIED ({} entries)", ledger_ok);
+    println!("Pinned Plugins    : VERIFIED ({} installed)", plugins_ok);
 
     let gate = SecurityGate::new(cfg.workspace_dir.clone());
     let probe = gate.evaluate_command("su\u{200B}d\u{043E} rm -rf /");
     let ssrf_probe = BrowserEngine::validate_url("http://169.254.169.254/latest/meta-data/");
     println!(
-        "SecurityGate    : {}",
+        "SecurityGate      : {}",
         if probe.is_block() && ssrf_probe.is_err() {
             "PASS (fail-closed + SSRF-safe)"
         } else {
@@ -153,8 +161,108 @@ fn cmd_setup(cfg: &AgentConfig) -> Result<(), String> {
     let _ = EvidenceLedger::open(cfg.ledger_path())?;
     let _ = SnapshotGuard::new(cfg.snapshots_dir())?;
     let _ = PluginCatalog::load(cfg.plugins_dir())?;
-    println!("Initialized HostAgent v3.0.0 Apex at {}", cfg_path.display());
+    println!("Initialized HostAgent v4.0.0 Ultra at {}", cfg_path.display());
     Ok(())
+}
+
+fn cmd_community(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    match args.first().map(|s| s.as_str()) {
+        Some("search") | None => {
+            let q = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let hits = search_community(q);
+            println!("Found {} plugins (total catalog: {}):", hits.len(), catalog_count());
+            for p in hits.iter().take(25) {
+                println!("- {:20} [{:12}] ({}) {}", p.id, p.category, p.tier, p.description);
+            }
+            if hits.len() > 25 {
+                println!("...and {} more (refine query to filter).", hits.len() - 25);
+            }
+            Ok(())
+        }
+        Some("info") => {
+            let id = args.get(1).ok_or("usage: hostagent community info <plugin_id>")?;
+            let p = find_community_plugin(id)
+                .ok_or_else(|| format!("plugin '{}' not found in catalog", id))?;
+            println!(
+                "ID         : {}\nCategory   : {}\nTier       : {}\nVersion    : {}\nEntrypoint : {}\nDescription: {}",
+                p.id, p.category, p.tier, p.version, p.entrypoint, p.description
+            );
+            Ok(())
+        }
+        Some("install") => {
+            let id = args.get(1).ok_or("usage: hostagent community install <plugin_id>")?;
+            let mut cat = PluginCatalog::load(cfg.plugins_dir())?;
+            let m = install_from_community(&mut cat, id)?;
+            println!(
+                "Installed '{}' v{} [{}] pinned sha256={}",
+                m.id,
+                m.version,
+                m.tier,
+                &m.pinned_sha256[..16]
+            );
+            Ok(())
+        }
+        Some("add-source") => {
+            if args.len() < 3 {
+                return Err("usage: hostagent community add-source <name> <https_url>".to_string());
+            }
+            let _ = PluginCatalog::load(cfg.plugins_dir())?;
+            let mut reg = CommunitySourceRegistry::open(&cfg.plugins_dir())?;
+            let s = reg.add_source(&args[1], &args[2])?;
+            println!("Added third-party community source '{}' -> {}", s.name, s.index_url);
+            Ok(())
+        }
+        Some("sources") => {
+            let reg = CommunitySourceRegistry::open(&cfg.plugins_dir())?;
+            if reg.list().is_empty() {
+                println!("No custom third-party sources configured (using built-in {} plugins).", catalog_count());
+            } else {
+                for s in reg.list() {
+                    println!("- {} -> {} (trusted={})", s.name, s.index_url, s.trusted);
+                }
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown community subcommand '{}'", other)),
+    }
+}
+
+fn cmd_bots(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    match args.first().map(|s| s.as_str()) {
+        Some("status") | None => {
+            println!("=== HostAgent v4.0 Native Bots ===");
+            for (name, env_var, ready) in native_bots_status() {
+                println!(
+                    "- {:10} : {} ({})",
+                    name,
+                    if ready { "CONFIGURED" } else { "WAITING FOR TOKEN" },
+                    env_var
+                );
+            }
+            Ok(())
+        }
+        Some("run") => {
+            let kind = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            if kind != "telegram" {
+                return Err(
+                    "for discord/slack/whatsapp/signal webhooks run `hostagent gateway`; for Telegram long-polling run `hostagent bots run telegram`"
+                        .to_string(),
+                );
+            }
+            let token = env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default();
+            let allowlist: Vec<String> = args
+                .windows(2)
+                .find(|w| w[0] == "--allow")
+                .map(|w| w[1].split(',').map(|s| s.trim().to_string()).collect())
+                .unwrap_or_default();
+            let offline = args.iter().any(|a| a == "--offline");
+            let router = build_live_router(cfg);
+            let mock = MockProvider::new(vec![]);
+            let provider: &dyn LlmProvider = if offline { &mock } else { &router };
+            run_telegram_polling_bot(&token, cfg, provider, &allowlist, None)
+        }
+        Some(other) => Err(format!("unknown bots subcommand '{}'", other)),
+    }
 }
 
 fn cmd_desktop(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
@@ -205,10 +313,11 @@ fn cmd_vision(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_integrations() -> Result<(), String> {
-    println!("=== Built-in HostAgent v3.0 Integrations ===");
+    println!("=== Built-in HostAgent v4.0 First-Party Integrations ===");
     for (id, desc) in builtin_integrations() {
         println!("- {:16} : {}", id, desc);
     }
+    println!("(Plus {} plugins in `hostagent community search`)", catalog_count());
     Ok(())
 }
 
@@ -258,21 +367,29 @@ fn cmd_security_check(cfg: &AgentConfig, args: &[String]) -> Result<(), String> 
 }
 
 fn cmd_browser(args: &[String]) -> Result<(), String> {
-    let engine = BrowserEngine::discover();
-    match args.first().map(|s| s.as_str()) {
-        Some("status") | None => {
-            println!("Browser backend: {}", engine.backend.label());
-            Ok(())
+    if args.is_empty() || args[0] == "status" {
+        println!("=== HostAgent v4.0 Browser Engines ===");
+        for (name, st) in BrowserEngine::all_engines_status() {
+            println!("- {:12}: {}", name, st);
         }
-        Some(action) => {
-            let url = args
-                .get(1)
-                .ok_or("usage: hostagent browser <open|extract|verify> <url>")?;
-            let out = engine.browse(action, url)?;
-            println!("{}", out);
-            Ok(())
-        }
+        return Ok(());
     }
+
+    let (engine_name, rest) = if args[0] == "--engine" && args.len() >= 3 {
+        (args[1].as_str(), &args[2..])
+    } else {
+        ("auto", args)
+    };
+    let engine = BrowserEngine::select(engine_name)?;
+    let action = rest
+        .first()
+        .ok_or("usage: hostagent browser [--engine hostnavik|playwright|auto] <action> <url>")?;
+    let url = rest
+        .get(1)
+        .ok_or("usage: hostagent browser [--engine hostnavik|playwright|auto] <action> <url>")?;
+    let out = engine.browse(action, url)?;
+    println!("{}", out);
+    Ok(())
 }
 
 fn cmd_ledger(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
@@ -389,7 +506,7 @@ fn cmd_chat(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    println!("HostAgent v3.0 Apex REPL [session={}] (type 'exit' to quit)", session);
+    println!("HostAgent v4.0 Ultra REPL [session={}] (type 'exit' to quit)", session);
     let stdin = io::stdin();
     loop {
         print!("you> ");
