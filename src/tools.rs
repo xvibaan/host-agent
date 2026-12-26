@@ -12,6 +12,7 @@ use crate::memory::MemoryStore;
 use crate::sandbox::OsSandbox;
 use crate::security::{redact_secrets, Decision, SecurityGate};
 use crate::skills::SkillRegistry;
+use crate::web_search::SearchEngine;
 use crate::snapshot::SnapshotGuard;
 use std::collections::BTreeMap;
 use std::fs;
@@ -46,6 +47,7 @@ impl<'a> ToolRuntime<'a> {
             "browser_open" => self.run_browser("open", args),
             "browser_extract" => self.run_browser("extract", args),
             "browser_verify" => self.run_browser("verify", args),
+            "web_search" => self.run_web_search(args),
             "ocr_image" => self.run_ocr(args),
             "pdf_extract" => self.run_pdf(args),
             "ntfy_alert" => self.run_ntfy(args),
@@ -115,6 +117,39 @@ impl<'a> ToolRuntime<'a> {
             }
             Err(e) => ToolResult {
                 tool_name: "shell_exec".to_string(),
+                ok: false,
+                output: e,
+            },
+        }
+    }
+
+    fn run_web_search(&self, args: &BTreeMap<String, String>) -> ToolResult {
+        let query = match args.get("query") {
+            Some(q) if !q.trim().is_empty() => q.trim(),
+            _ => {
+                return ToolResult {
+                    tool_name: "web_search".to_string(),
+                    ok: false,
+                    output: "missing 'query' argument".to_string(),
+                }
+            }
+        };
+        let max_results = args
+            .get("max_results")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(5);
+        let engine = SearchEngine::from_env();
+        match engine.execute(query, max_results) {
+            Ok(mut raw) => {
+                truncate_utf8_bytes(&mut raw, 6_000);
+                ToolResult {
+                    tool_name: "web_search".to_string(),
+                    ok: true,
+                    output: raw,
+                }
+            }
+            Err(e) => ToolResult {
+                tool_name: "web_search".to_string(),
                 ok: false,
                 output: e,
             },

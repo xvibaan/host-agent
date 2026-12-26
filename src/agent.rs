@@ -62,9 +62,9 @@ impl<'a> AgentEngine<'a> {
     pub fn build_system_prompt(&self, user_input: &str) -> String {
         let mut sections = Vec::new();
         sections.push(format!(
-            "You are {}, a v5.0 Omni fail-closed autonomous Rust AI agent built by HOST (ViBAAN).\n\
+            "You are {}, a v7.3 fail-closed autonomous Rust AI agent built by HOST (ViBAAN).\n\
              Browser backend: {} | OS Sandbox: {}.\n\
-             Available tools: shell_exec, file_read, file_write, browser_open, browser_extract, browser_verify, ocr_image, pdf_extract, ntfy_alert, memory_read, memory_write, skill_list, skill_create.\n\
+             Available tools: shell_exec, file_read, file_write, web_search, browser_open, browser_extract, browser_verify, ocr_image, pdf_extract, ntfy_alert, memory_read, memory_write, skill_list, skill_create.\n\
              Invoke tools with: <tool_call>{{\"name\":\"...\",\"args\":{{...}}}}</tool_call>",
             self.config.agent_name,
             self.browser.backend.label(),

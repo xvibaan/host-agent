@@ -160,7 +160,7 @@ fn build_live_router(cfg: &AgentConfig) -> FailoverRouter {
 }
 
 fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
-    println!("=== HostAgent v7.1.0 Autonome Doctor ===");
+    println!("=== HostAgent v7.3.0 Online-Ready Cross-Platform Doctor ===");
     println!("Agent Name        : {}", cfg.agent_name);
     println!("Primary Provider  : {} ({})", cfg.provider_base_url, cfg.model);
     println!("Active Browser    : {}", BrowserEngine::discover().backend.label());

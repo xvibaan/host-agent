@@ -6,7 +6,8 @@
 use crate::json::{parse_json, JsonValue};
 use crate::security::redact_secrets;
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchEngine {
@@ -153,19 +154,59 @@ impl SearchEngine {
         }
     }
 
+    /// Selects the best configured search engine from env vars, falling back to free DuckDuckGo.
+    pub fn from_env() -> Self {
+        if let Ok(u) = std::env::var("SEARXNG_URL") {
+            if !u.trim().is_empty() {
+                return SearchEngine::SearXng { base_url: u };
+            }
+        }
+        if let Ok(k) = std::env::var("BRAVE_API_KEY") {
+            if !k.trim().is_empty() {
+                return SearchEngine::Brave { api_key: k };
+            }
+        }
+        if let Ok(k) = std::env::var("TAVILY_API_KEY") {
+            if !k.trim().is_empty() {
+                return SearchEngine::Tavily { api_key: k };
+            }
+        }
+        if let Ok(k) = std::env::var("PERPLEXITY_API_KEY") {
+            if !k.trim().is_empty() {
+                return SearchEngine::Perplexity { api_key: k };
+            }
+        }
+        SearchEngine::DuckDuckGo
+    }
+
+    /// Executes the search via `curl -K -` (URL, headers, and body passed over stdin so API keys
+    /// never appear in `ps aux`).
     pub fn execute(&self, query: &str, max_results: u8) -> Result<String, String> {
         let plan = self.plan(query, max_results)?;
-        let mut cmd = Command::new("curl");
-        cmd.args(["-fsS", "--max-time", "20", "-X", &plan.method]);
+        let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut cfg = String::new();
+        cfg.push_str(&format!("url = \"{}\"\n", esc(&plan.url)));
+        cfg.push_str(&format!("request = \"{}\"\n", esc(&plan.method)));
+        cfg.push_str("max-time = 20\n");
         for (k, v) in &plan.headers {
-            cmd.arg("-H").arg(format!("{}: {}", k, v));
+            cfg.push_str(&format!("header = \"{}: {}\"\n", esc(k), esc(v)));
         }
         if let Some(body) = &plan.body {
-            cmd.arg("-d").arg(body);
+            cfg.push_str(&format!("data-raw = \"{}\"\n", esc(body)));
         }
-        cmd.arg(&plan.url);
-        let out = cmd
-            .output()
+
+        let mut child = Command::new("curl")
+            .args(["-fsS", "-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("search '{}' curl spawn failed: {}", plan.engine_name, e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
             .map_err(|e| format!("search '{}' curl failed: {}", plan.engine_name, e))?;
         if !out.status.success() {
             return Err(format!(
