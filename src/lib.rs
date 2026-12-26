@@ -1,7 +1,8 @@
-//! HostAgent v6.0.0 ("Titan Edition") — Pure Rust, zero-dependency, fail-closed autonomous AI agent.
+//! HostAgent v7.0.0 ("Autonome Edition") — Pure Rust, zero-dependency, fail-closed autonomous AI agent.
 //! Copyright (c) 2026 HOST (ViBAAN / xvibaan). Licensed under HOST Custom License v1.0.
 
 pub mod agent;
+pub mod autonomy;
 pub mod bots;
 pub mod browser;
 pub mod channels;
@@ -40,5 +41,3 @@ pub mod vector_rag;
 pub mod voice_meetings;
 pub mod web_search;
 pub mod workflows;
-pub mod seo;
-pub mod compression;

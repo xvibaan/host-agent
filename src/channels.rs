@@ -1,11 +1,21 @@
-//! Multi-Platform Outbound Connectors (22 Channels) + Group Chat Guard, Streaming Chunker,
-//! Typing Indicator & Reaction Helpers — Pure `std` Rust.
+//! Multi-Platform Outbound Connectors + GroupChatGuard + Markdown-Aware Streaming Chunker.
+//!
+//! Hardened v7.1:
+//! - Zero `ps aux` secret leaks: passes curl URL/headers via stdin (`curl -K -`) and JSON body via
+//!   `0600` temp file (`--data-binary @<tmp>`) cleaned up immediately after request.
+//! - Markdown-aware chunking: splits at paragraph/line boundaries and closes/reopens fenced code blocks.
+//! - Structured `bot_user_id` mention verification in `GroupChatGuard` (prevents plain-text spoofing).
 
 use crate::json::JsonValue;
 use crate::security::redact_secrets;
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+/// 8 built-in outbound transports + 5 native bot runtimes; additional regional/federated channels
+/// route through `GenericWebhook` or MCP channel adapters.
 pub const SUPPORTED_CHANNEL_NAMES: &[&str] = &[
     "telegram",
     "discord",
@@ -40,6 +50,7 @@ pub enum ChannelTarget {
     GoogleChatWebhook { webhook_url: String },
     Matrix { homeserver_url: String, room_id: String, access_token: String },
     MsTeamsWebhook { webhook_url: String },
+    SignalCli { base_url: String, number: String, recipient: String },
     GenericWebhook { channel_name: String, endpoint_url: String, bearer_token: Option<String> },
 }
 
@@ -51,10 +62,11 @@ pub struct PreparedDispatch {
     pub json_body: String,
 }
 
-/// Group chat safety: mention-gating + bot-loop protection.
+/// Group chat safety: structured bot_user_id mention-gating + bot-loop protection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupChatGuard {
     pub bot_handle: String,
+    pub bot_user_id: Option<String>,
     pub self_sender_ids: Vec<String>,
     pub require_mention_in_groups: bool,
 }
@@ -65,6 +77,12 @@ impl GroupChatGuard {
             return false; // prevent bot-to-bot loops
         }
         if is_group && self.require_mention_in_groups {
+            // If structured bot_user_id is configured (Discord `<@123>`, Slack `<@U123>`), require exact ID token
+            if let Some(uid) = &self.bot_user_id {
+                let structured = format!("<@{}>", uid);
+                let structured_nick = format!("<@!{}>", uid);
+                return text.contains(&structured) || text.contains(&structured_nick);
+            }
             let needle = format!("@{}", self.bot_handle.to_ascii_lowercase());
             return text.to_ascii_lowercase().contains(&needle);
         }
@@ -72,20 +90,70 @@ impl GroupChatGuard {
     }
 }
 
-/// Splits long responses cleanly into channel-safe streaming chunks (e.g. 2000 for Discord, 4096 for Telegram).
+/// Splits long responses cleanly at newline boundaries while preserving Markdown ``` code fences.
 pub fn chunk_message_for_channel(text: &str, max_chars: usize) -> Vec<String> {
     let limit = max_chars.max(64);
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= limit {
+    if text.chars().count() <= limit {
         return vec![text.to_string()];
     }
-    chars
-        .chunks(limit)
-        .map(|c| c.iter().collect::<String>())
-        .collect()
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut in_fence = false;
+    let mut fence_lang = String::new();
+
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        let toggles_fence = trimmed.starts_with("```");
+
+        // Reserve room for closing ``` if inside a code block
+        let reserve = if in_fence { 5 } else { 0 };
+        if !current.is_empty() && current.chars().count() + line.chars().count() + 1 + reserve > limit {
+            if in_fence {
+                current.push_str("\n```");
+            }
+            chunks.push(current);
+            current = if in_fence {
+                format!("```{}\n", fence_lang)
+            } else {
+                String::new()
+            };
+        }
+
+        if line.chars().count() > limit {
+            // Single very long line fallback: char-safe split
+            let chars: Vec<char> = line.chars().collect();
+            for part in chars.chunks(limit.saturating_sub(reserve).max(32)) {
+                if !current.is_empty() {
+                    chunks.push(current);
+                    current = String::new();
+                }
+                current.push_str(&part.iter().collect::<String>());
+            }
+        } else {
+            if !current.is_empty() && !current.ends_with('\n') {
+                current.push('\n');
+            }
+            current.push_str(line);
+        }
+
+        if toggles_fence {
+            if !in_fence {
+                in_fence = true;
+                fence_lang = trimmed.trim_start_matches("```").trim().to_string();
+            } else {
+                in_fence = false;
+                fence_lang.clear();
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
-/// Builds a Telegram typing indicator (`sendChatAction`) or reaction payload.
 pub fn prepare_telegram_typing(bot_token: &str, chat_id: &str) -> PreparedDispatch {
     let mut body = BTreeMap::new();
     body.insert("chat_id".to_string(), JsonValue::String(chat_id.to_string()));
@@ -223,6 +291,25 @@ impl ChannelTarget {
                     json_body: JsonValue::Object(body).to_compact_string(),
                 })
             }
+            ChannelTarget::SignalCli {
+                base_url,
+                number,
+                recipient,
+            } => {
+                let mut body = BTreeMap::new();
+                body.insert("message".to_string(), JsonValue::String(clean_text));
+                body.insert("number".to_string(), JsonValue::String(number.clone()));
+                body.insert(
+                    "recipients".to_string(),
+                    JsonValue::Array(vec![JsonValue::String(recipient.clone())]),
+                );
+                Ok(PreparedDispatch {
+                    channel_name: "signal-cli".to_string(),
+                    endpoint_url: format!("{}/v2/send", base_url.trim_end_matches('/')),
+                    headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                    json_body: JsonValue::Object(body).to_compact_string(),
+                })
+            }
             ChannelTarget::GenericWebhook {
                 channel_name,
                 endpoint_url,
@@ -247,24 +334,78 @@ impl ChannelTarget {
         }
     }
 
+    /// Sends via `curl -K -` (headers + URL over stdin) and `0600` temp body file so zero tokens
+    /// or message contents ever appear in `ps aux`.
     pub fn send(&self, text: &str) -> Result<String, String> {
         let dispatch = self.prepare(text)?;
-        let mut cmd = Command::new("curl");
-        cmd.args(["-fsS", "--max-time", "15", "-X", "POST"]);
-        for (k, v) in &dispatch.headers {
-            cmd.arg("-H").arg(format!("{}: {}", k, v));
-        }
-        cmd.arg("-d").arg(&dispatch.json_body).arg(&dispatch.endpoint_url);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let body_path = std::env::temp_dir().join(format!("hostagent_chan_{}_{}.json", std::process::id(), ts));
+        write_private_file(&body_path, dispatch.json_body.as_bytes())?;
 
-        let out = cmd
-            .output()
-            .map_err(|e| format!("channel '{}' curl spawn failed: {}", dispatch.channel_name, e))?;
+        let mut cfg = String::new();
+        cfg.push_str(&format!("url = \"{}\"\n", escape_curl_cfg(&dispatch.endpoint_url)));
+        cfg.push_str("request = \"POST\"\n");
+        cfg.push_str("max-time = 20\n");
+        for (k, v) in &dispatch.headers {
+            cfg.push_str(&format!("header = \"{}: {}\"\n", escape_curl_cfg(k), escape_curl_cfg(v)));
+        }
+        cfg.push_str(&format!(
+            "data-binary = \"@{}\"\n",
+            escape_curl_cfg(&body_path.to_string_lossy())
+        ));
+
+        let mut child = Command::new("curl")
+            .args(["-fsS", "-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                let _ = fs::remove_file(&body_path);
+                format!("channel '{}' curl spawn failed: {}", dispatch.channel_name, e)
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| {
+            let _ = fs::remove_file(&body_path);
+            format!("channel '{}' curl wait failed: {}", dispatch.channel_name, e)
+        })?;
+        let _ = fs::remove_file(&body_path);
+
         if !out.status.success() {
             let err = redact_secrets(&String::from_utf8_lossy(&out.stderr));
             return Err(format!("channel '{}' HTTP error: {}", dispatch.channel_name, err));
         }
         Ok(redact_secrets(&String::from_utf8_lossy(&out.stdout)))
     }
+}
+
+fn escape_curl_cfg(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("failed to create private temp file: {}", e))?;
+    f.write_all(data)
+        .map_err(|e| format!("failed to write private temp file: {}", e))
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    fs::write(path, data).map_err(|e| format!("failed to write temp file: {}", e))
 }
 
 #[cfg(test)]
@@ -306,18 +447,24 @@ mod tests {
         .unwrap();
         assert!(mx.endpoint_url.contains("/_matrix/client/v3/rooms/"));
 
+        // Structured bot_user_id prevents plain-text "@hostagent" spoofing
         let guard = GroupChatGuard {
             bot_handle: "hostagent".into(),
+            bot_user_id: Some("U999BOT".into()),
             self_sender_ids: vec!["bot-self".into()],
             require_mention_in_groups: true,
         };
-        assert!(!guard.should_respond(true, "bot-self", "@hostagent hi"));
-        assert!(!guard.should_respond(true, "u1", "hello everyone"));
-        assert!(guard.should_respond(true, "u1", "@hostagent summarize"));
+        assert!(!guard.should_respond(true, "bot-self", "<@U999BOT> hi"));
+        assert!(!guard.should_respond(true, "u1", "@hostagent spoofed"));
+        assert!(guard.should_respond(true, "u1", "<@U999BOT> summarize"));
         assert!(guard.should_respond(false, "u1", "direct hi"));
 
-        let chunks = chunk_message_for_channel(&"a".repeat(250), 100);
-        assert_eq!(chunks.len(), 3);
+        // Markdown code-fence-aware chunking
+        let md = "Intro line\n```rust\nfn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\n```\nDone";
+        let chunks = chunk_message_for_channel(md, 64);
+        assert!(chunks.len() >= 2);
+        assert!(chunks[0].ends_with("```"));
+        assert!(chunks[1].starts_with("```rust"));
         assert!(prepare_telegram_typing("123:ABC", "999").endpoint_url.contains("sendChatAction"));
     }
 }

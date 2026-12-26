@@ -38,8 +38,9 @@ pub struct AgentEngine<'a> {
 impl<'a> AgentEngine<'a> {
     pub fn new(config: &'a AgentConfig, provider: &'a dyn LlmProvider) -> Result<Self, String> {
         let security = SecurityGate::new(config.workspace_dir.clone())
-            .with_network_allowed(config.allow_network_commands);
-        let sandbox = OsSandbox::discover(config.allow_network_commands, false);
+            .with_network_allowed(config.allow_network_commands)
+            .with_auto_approve_commands(config.auto_approve_commands.clone());
+        let sandbox = OsSandbox::discover(config.allow_network_commands, config.require_sandbox);
         let browser = BrowserEngine::discover();
         let snapshots = SnapshotGuard::new(config.snapshots_dir())?;
         let ledger = EvidenceLedger::open(config.ledger_path())?;

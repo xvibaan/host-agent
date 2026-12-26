@@ -307,7 +307,7 @@ fn format_cmd_output(source: &str, out: std::process::Output) -> Result<String, 
         return Err(format!("{} exited with error: {}", source, redact_secrets(&err)));
     }
     if text.len() > 16_384 {
-        text.truncate(16_384);
+        truncate_utf8_bytes(&mut text, 16_384);
         text.push_str("\n...[truncated]");
     }
     Ok(redact_secrets(&text))
@@ -397,5 +397,15 @@ mod tests {
         .expect("playwright args");
         assert_eq!(pw[0], "screenshot");
         assert!(BrowserEngine::build_playwright_args("screenshot", "http://127.0.0.1").is_err());
+    }
+}
+
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut idx = max_bytes;
+        while idx > 0 && !s.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        s.truncate(idx);
     }
 }

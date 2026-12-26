@@ -1,6 +1,7 @@
-//! HostAgent v6.0.0 ("Titan Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
+//! HostAgent v7.1.0 ("Autonome Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
 
 use host_agent::agent::AgentEngine;
+use host_agent::autonomy::{slugify_skill_name, synthesize_and_save_skill, AutonomousGoalRunner, MistakeJournal};
 use host_agent::channels::SUPPORTED_CHANNEL_NAMES;
 use host_agent::cluster::{bonjour_service_record, default_cloud_worker_profiles, NodeRegistry};
 use host_agent::computer_use::{probe_desktop_tools, ComputerUseController, ComputerUsePolicy, DesktopAction};
@@ -55,6 +56,9 @@ fn main() {
     let mut cfg = AgentConfig::resolve_default();
     let res = match args[0].as_str() {
         "doctor" => cmd_doctor(&cfg),
+        "auto" => cmd_auto(&cfg, &args[1..]),
+        "mistakes" => cmd_mistakes(&cfg, &args[1..]),
+        "auto-skill" => cmd_auto_skill(&cfg, &args[1..]),
         "onboard" => run_onboarding_wizard(&mut cfg),
         "tui" => cmd_tui(&cfg, &args[1..]),
         "mcp-serve" => serve_mcp_stdio(&cfg),
@@ -110,7 +114,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "HostAgent v6.0.0 (Titan Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
+        "HostAgent v7.1.0 (Autonome Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
          License: HOST Custom License v1.0 | Browsers: xvibaan/hostnavik + Playwright\n\n\
          USAGE:\n\
            hostagent doctor | setup | desktop [--bind 127.0.0.1:8788] [--offline]\n\
@@ -134,27 +138,33 @@ fn print_help() {
 }
 
 fn build_live_router(cfg: &AgentConfig) -> FailoverRouter {
-    let mut providers: Vec<Box<dyn LlmProvider>> = vec![Box::new(OpenAiCompatProvider::new(
-        cfg.provider_base_url.clone(),
-        cfg.model.clone(),
-        cfg.api_key.clone(),
-    ))];
+    let mut providers: Vec<Box<dyn LlmProvider>> = vec![Box::new(
+        OpenAiCompatProvider::new(
+            cfg.provider_base_url.clone(),
+            cfg.model.clone(),
+            cfg.api_key.clone(),
+        )
+        .with_timeout(cfg.timeout_secs),
+    )];
     if cfg.fallback_base_url != cfg.provider_base_url || cfg.fallback_model != cfg.model {
-        providers.push(Box::new(OpenAiCompatProvider::new(
-            cfg.fallback_base_url.clone(),
-            cfg.fallback_model.clone(),
-            String::new(),
-        )));
+        providers.push(Box::new(
+            OpenAiCompatProvider::new(
+                cfg.fallback_base_url.clone(),
+                cfg.fallback_model.clone(),
+                String::new(),
+            )
+            .with_timeout(cfg.timeout_secs),
+        ));
     }
     FailoverRouter::new(providers, 30)
 }
 
 fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
-    println!("=== HostAgent v6.0.0 Titan Doctor ===");
+    println!("=== HostAgent v7.1.0 Autonome Doctor ===");
     println!("Agent Name        : {}", cfg.agent_name);
     println!("Primary Provider  : {} ({})", cfg.provider_base_url, cfg.model);
     println!("Active Browser    : {}", BrowserEngine::discover().backend.label());
-    println!("OS Shell Sandbox  : {}", OsSandbox::discover(cfg.allow_network_commands, false).kind.label());
+    println!("OS Shell Sandbox  : {}", OsSandbox::discover(cfg.allow_network_commands, cfg.require_sandbox).kind.label());
     println!("Community Catalog : {} curated plugins (12 categories)", catalog_count());
     println!("Channels & Bots   : {} channels + 5 native bot runtimes + GroupChatGuard", SUPPORTED_CHANNEL_NAMES.len());
     println!("Protocols         : Reverse MCP Server + A2A/ACP + 10-Engine Web Search + Computer Use");
@@ -181,7 +191,9 @@ fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
 
     println!("Memory / Vectors  : {} notes | {} RAG vectors", mem.list().len(), vecs.len());
     println!("MCP Servers       : {}/6 registered", mcp.list().len());
-    println!("Skills / Cron     : {} skills | {} cron jobs", skills.list().len(), cron.list().len());
+    let mistakes = MistakeJournal::open(cfg.home_dir.join("mistakes.jsonl"))?;
+    println!("Skills / Cron     : {} skills | {} cron jobs | {} learned mistakes", skills.list().len(), cron.list().len(), mistakes.list().len());
+    println!("Autonomy Engine   : ACTIVE (MistakeJournal + AutoSkillSynthesizer + Checkpointed GoalRunner)");
     println!("Evidence Ledger   : VERIFIED ({} entries)", ledger_ok);
     println!("Pinned Plugins    : VERIFIED ({} installed)", plugins_ok);
 
@@ -210,7 +222,7 @@ fn cmd_setup(cfg: &AgentConfig) -> Result<(), String> {
     let _ = EvidenceLedger::open(cfg.ledger_path())?;
     let _ = SnapshotGuard::new(cfg.snapshots_dir())?;
     let _ = PluginCatalog::load(cfg.plugins_dir())?;
-    println!("Initialized HostAgent v6.0.0 Titan at {}", cfg_path.display());
+    println!("Initialized HostAgent v7.1.0 Autonome at {}", cfg_path.display());
     Ok(())
 }
 
@@ -544,7 +556,8 @@ fn cmd_security_check(cfg: &AgentConfig, args: &[String]) -> Result<(), String> 
     }
     let cmd = args.join(" ");
     let gate = SecurityGate::new(cfg.workspace_dir.clone())
-        .with_network_allowed(cfg.allow_network_commands);
+        .with_network_allowed(cfg.allow_network_commands)
+        .with_auto_approve_commands(cfg.auto_approve_commands.clone());
     match gate.evaluate_command(&cmd) {
         Decision::Allow => println!("ALLOW"),
         Decision::Hold(reason) => println!("HOLD: {}", reason),
@@ -942,4 +955,96 @@ fn cmd_voice_call(args: &[String]) -> Result<(), String> {
         }
         _ => Err("usage: hostagent voice-call <twiml <greeting> | meeting <platform> <room>>".to_string()),
     }
+}
+
+
+fn cmd_auto(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let objective = args
+        .first()
+        .ok_or("usage: hostagent auto <goal> [--steps s1|s2|s3] [--max-retries 3] [--offline]")?;
+    let max_retries: u32 = args
+        .windows(2)
+        .find(|w| w[0] == "--max-retries")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(3);
+    let offline = args.iter().any(|a| a == "--offline");
+    let steps = args
+        .windows(2)
+        .find(|w| w[0] == "--steps")
+        .map(|w| AutonomousGoalRunner::decompose_goal(&w[1]))
+        .unwrap_or_else(|| AutonomousGoalRunner::decompose_goal(objective));
+
+    let goal_id = slugify_skill_name(objective);
+    let runner = AutonomousGoalRunner::new(cfg.home_dir.clone(), max_retries, true);
+
+    let report = if offline {
+        runner.run_until_complete(&goal_id, objective, steps, |step, attempt, _ctx| {
+            Ok(format!("[offline-auto attempt={}] completed: {}", attempt, step))
+        })?
+    } else {
+        let router = build_live_router(cfg);
+        runner.run_until_complete(&goal_id, objective, steps, |step, attempt, ctx| {
+            let mut engine = AgentEngine::new(cfg, &router)?;
+            let prompt = if ctx.is_empty() {
+                format!("Complete this goal step autonomously (attempt {}): {}", attempt, step)
+            } else {
+                format!("{}
+Complete this goal step autonomously (attempt {}): {}", ctx, attempt, step)
+            };
+            engine
+                .run_session_turn(&format!("auto-{}", goal_id), &prompt)
+                .map(|r| r.final_reply)
+        })?
+    };
+
+    println!(
+        "Goal '{}' completed={} ({}/{} steps, retries={}, lessons={}, skill={:?})",
+        report.goal_id,
+        report.completed,
+        report.steps_done,
+        report.steps_total,
+        report.total_retries,
+        report.lessons_learned.len(),
+        report.synthesized_skill
+    );
+    Ok(())
+}
+
+fn cmd_mistakes(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let mut journal = MistakeJournal::open(cfg.home_dir.join("mistakes.jsonl"))?;
+    match args.first().map(|s| s.as_str()) {
+        Some("record") => {
+            if args.len() < 4 {
+                return Err("usage: hostagent mistakes record <context> <error> <verified_fix>".to_string());
+            }
+            let l = journal.record(&args[1], &args[2], &args[3])?;
+            println!("Recorded lesson '{}' (hits={})", l.id, l.hits);
+            Ok(())
+        }
+        Some("recall") => {
+            let q = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            for l in journal.recall(q, 5) {
+                println!("- [{}x] {} => {}", l.hits, l.error_signature, l.verified_fix);
+            }
+            Ok(())
+        }
+        Some("list") | None => {
+            println!("Learned mistakes ({}):", journal.list().len());
+            for l in journal.list() {
+                println!("- [{}x] ({}) {} => {}", l.hits, l.task_context, l.error_signature, l.verified_fix);
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown mistakes subcommand '{}'", other)),
+    }
+}
+
+fn cmd_auto_skill(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    if args.len() < 3 {
+        return Err("usage: hostagent auto-skill <name> <objective> <step1|step2|step3>".to_string());
+    }
+    let steps = AutonomousGoalRunner::decompose_goal(&args[2]);
+    let skill = synthesize_and_save_skill(cfg.skills_dir(), &args[0], &args[1], &steps, &[])?;
+    println!("Synthesized and registered SKILL.md '{}'", skill.name);
+    Ok(())
 }

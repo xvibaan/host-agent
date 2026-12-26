@@ -19,6 +19,9 @@ pub struct AgentConfig {
     pub fallback_model: String,
     pub max_turns: usize,
     pub max_context_chars: usize,
+    pub timeout_secs: u64,
+    pub require_sandbox: bool,
+    pub auto_approve_commands: Vec<String>,
     pub telemetry_enabled: bool,
     pub allow_network_commands: bool,
     pub gateway_bind: String,
@@ -37,7 +40,16 @@ impl AgentConfig {
             fallback_base_url: "http://127.0.0.1:11434/v1".to_string(),
             fallback_model: "phi3:mini".to_string(),
             max_turns: 16,
-            max_context_chars: 48_000,
+            max_context_chars: 180_000,
+            timeout_secs: 300,
+            require_sandbox: true,
+            auto_approve_commands: vec![
+                "git", "python3", "python", "node", "npm", "npx", "pip", "uv",
+                "mkdir", "cp", "mv", "tar", "zip", "unzip", "grep", "find", "sed", "awk", "rg", "jq",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
             telemetry_enabled: false,
             allow_network_commands: false,
             gateway_bind: "127.0.0.1:8787".to_string(),
@@ -84,6 +96,26 @@ impl AgentConfig {
         if let Ok(v) = std::env::var("HOSTAGENT_GATEWAY_TOKEN") {
             self.gateway_auth_token = v;
         }
+        if let Ok(v) = std::env::var("HOSTAGENT_TIMEOUT_SECS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                self.timeout_secs = n.clamp(5, 3600);
+            }
+        }
+        if let Ok(v) = std::env::var("HOSTAGENT_MAX_CONTEXT_CHARS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.max_context_chars = n.clamp(8_000, 1_000_000);
+            }
+        }
+        if let Ok(v) = std::env::var("HOSTAGENT_REQUIRE_SANDBOX") {
+            self.require_sandbox = !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no");
+        }
+        if let Ok(v) = std::env::var("HOSTAGENT_AUTO_APPROVE_COMMANDS") {
+            self.auto_approve_commands = v
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
     }
 
     pub fn load_from_file(path: &Path, mut base: Self) -> Result<Self, String> {
@@ -115,6 +147,26 @@ impl AgentConfig {
         if let Some(v) = map.get("allow_network_commands") {
             base.allow_network_commands = v == "true";
         }
+        if let Some(v) = map.get("timeout_secs") {
+            if let Ok(n) = v.parse::<u64>() {
+                base.timeout_secs = n.clamp(5, 3600);
+            }
+        }
+        if let Some(v) = map.get("max_context_chars") {
+            if let Ok(n) = v.parse::<usize>() {
+                base.max_context_chars = n.clamp(8_000, 1_000_000);
+            }
+        }
+        if let Some(v) = map.get("require_sandbox") {
+            base.require_sandbox = v != "false";
+        }
+        if let Some(v) = map.get("auto_approve_commands") {
+            base.auto_approve_commands = v
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
         if let Some(v) = map.get("gateway_bind") {
             base.gateway_bind = v.clone();
         }
@@ -138,6 +190,10 @@ impl AgentConfig {
              fallback_base_url = \"{}\"\n\
              fallback_model = \"{}\"\n\
              max_turns = {}\n\
+             max_context_chars = {}\n\
+             timeout_secs = {}\n\
+             require_sandbox = {}\n\
+             auto_approve_commands = \"{}\"\n\
              telemetry_enabled = false\n\
              allow_network_commands = {}\n\
              gateway_bind = \"{}\"\n\
@@ -149,6 +205,10 @@ impl AgentConfig {
             escape_toml(&self.fallback_base_url),
             escape_toml(&self.fallback_model),
             self.max_turns,
+            self.max_context_chars,
+            self.timeout_secs,
+            self.require_sandbox,
+            escape_toml(&self.auto_approve_commands.join(",")),
             self.allow_network_commands,
             escape_toml(&self.gateway_bind),
             escape_toml(&self.gateway_auth_token),
