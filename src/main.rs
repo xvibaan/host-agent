@@ -1,0 +1,532 @@
+//! HostAgent v3.0.0 ("Apex Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
+
+use host_agent::agent::AgentEngine;
+use host_agent::browser::BrowserEngine;
+use host_agent::config::AgentConfig;
+use host_agent::cron::{CronScheduler, CronTime};
+use host_agent::desktop::serve_desktop_ui;
+use host_agent::evolve::{evaluate_candidate, HoldoutCase};
+use host_agent::gateway::serve_webhook_gateway;
+use host_agent::integrations::builtin_integrations;
+use host_agent::ledger::EvidenceLedger;
+use host_agent::memory::MemoryStore;
+use host_agent::multimodal::{build_vision_payload, synthesize_speech, transcribe_audio};
+use host_agent::plugins::PluginCatalog;
+use host_agent::provider::{FailoverRouter, LlmProvider, MockProvider, OpenAiCompatProvider};
+use host_agent::rl_batch::{run_batch_with_checkpoint, BatchTask};
+use host_agent::security::{Decision, SecurityGate};
+use host_agent::skills::SkillRegistry;
+use host_agent::snapshot::SnapshotGuard;
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::process;
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return;
+    }
+
+    let cfg = AgentConfig::resolve_default();
+    let res = match args[0].as_str() {
+        "doctor" => cmd_doctor(&cfg),
+        "setup" => cmd_setup(&cfg),
+        "security-check" => cmd_security_check(&cfg, &args[1..]),
+        "chat" => cmd_chat(&cfg, &args[1..]),
+        "desktop" => cmd_desktop(&cfg, &args[1..]),
+        "browser" => cmd_browser(&args[1..]),
+        "voice" => cmd_voice(&cfg, &args[1..]),
+        "vision" => cmd_vision(&cfg, &args[1..]),
+        "integrations" => cmd_integrations(),
+        "batch" => cmd_batch(&cfg, &args[1..]),
+        "ledger" => cmd_ledger(&cfg, &args[1..]),
+        "snapshot" => cmd_snapshot(&cfg, &args[1..]),
+        "plugins" => cmd_plugins(&cfg, &args[1..]),
+        "evolve" => cmd_evolve(&args[1..]),
+        "memory" => cmd_memory(&cfg, &args[1..]),
+        "skills" => cmd_skills(&cfg, &args[1..]),
+        "cron" => cmd_cron(&cfg, &args[1..]),
+        "gateway" => cmd_gateway(&cfg, &args[1..]),
+        other => Err(format!(
+            "unknown subcommand '{}'. Run `hostagent --help`.",
+            other
+        )),
+    };
+
+    if let Err(e) = res {
+        eprintln!("error: {}", e);
+        process::exit(1);
+    }
+}
+
+fn print_help() {
+    println!(
+        "HostAgent v3.0.0 (Apex Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
+         License: HOST Custom License v1.0 | Browser: xvibaan/hostnavik\n\n\
+         USAGE:\n\
+           hostagent doctor\n\
+           hostagent setup\n\
+           hostagent desktop [--bind 127.0.0.1:8788] [--offline]\n\
+           hostagent chat [-q <prompt>] [--session <id>] [--offline]\n\
+           hostagent browser <open|extract|verify|status> [url]\n\
+           hostagent voice <stt <audio_file> | tts <text> <out.wav>>\n\
+           hostagent vision <image_file> <prompt>\n\
+           hostagent integrations\n\
+           hostagent batch demo\n\
+           hostagent security-check <command>\n\
+           hostagent ledger <verify|count>\n\
+           hostagent snapshot <list|rollback <id>>\n\
+           hostagent plugins <list|verify|revoke <id>>\n\
+           hostagent evolve demo\n\
+           hostagent memory <list|add|search|delete> ...\n\
+           hostagent skills <list|create|search|revoke> ...\n\
+           hostagent cron <list|add|check> ...\n\
+           hostagent gateway [--bind 127.0.0.1:8787] [--offline]"
+    );
+}
+
+fn build_live_router(cfg: &AgentConfig) -> FailoverRouter {
+    let mut providers: Vec<Box<dyn LlmProvider>> = vec![Box::new(OpenAiCompatProvider::new(
+        cfg.provider_base_url.clone(),
+        cfg.model.clone(),
+        cfg.api_key.clone(),
+    ))];
+    if cfg.fallback_base_url != cfg.provider_base_url || cfg.fallback_model != cfg.model {
+        providers.push(Box::new(OpenAiCompatProvider::new(
+            cfg.fallback_base_url.clone(),
+            cfg.fallback_model.clone(),
+            String::new(),
+        )));
+    }
+    FailoverRouter::new(providers, 30)
+}
+
+fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
+    println!("=== HostAgent v3.0.0 Apex Doctor ===");
+    println!("Agent Name      : {}", cfg.agent_name);
+    println!("Home Dir        : {}", cfg.home_dir.display());
+    println!("Workspace Dir   : {}", cfg.workspace_dir.display());
+    println!("Primary Provider: {} ({})", cfg.provider_base_url, cfg.model);
+    println!("Fallback        : {} ({})", cfg.fallback_base_url, cfg.fallback_model);
+    println!("Browser Backend : {}", BrowserEngine::discover().backend.label());
+    println!("Desktop UI      : built-in (`hostagent desktop --bind 127.0.0.1:8788`)");
+    println!("Multimodal      : Voice (STT/TTS) + Vision (PNG/JPEG/WebP/GIF)");
+    println!("Integrations    : {} built-in", builtin_integrations().len());
+    println!("Telemetry       : {} (enforced off)", cfg.telemetry_enabled);
+
+    let mem = MemoryStore::open(cfg.memory_path())?;
+    let skills = SkillRegistry::load(cfg.skills_dir())?;
+    let cron = CronScheduler::open(cfg.cron_path())?;
+    let ledger = EvidenceLedger::open(cfg.ledger_path())?;
+    let ledger_ok = ledger.verify_chain()?;
+    let plugins = PluginCatalog::load(cfg.plugins_dir())?;
+    let plugins_ok = plugins.verify_all()?;
+
+    println!("Memory Notes    : {}", mem.list().len());
+    println!("Installed Skills: {}", skills.list().len());
+    println!("Cron Jobs       : {}", cron.list().len());
+    println!("Evidence Ledger : VERIFIED ({} entries)", ledger_ok);
+    println!("Pinned Plugins  : VERIFIED ({} plugins)", plugins_ok);
+
+    let gate = SecurityGate::new(cfg.workspace_dir.clone());
+    let probe = gate.evaluate_command("su\u{200B}d\u{043E} rm -rf /");
+    let ssrf_probe = BrowserEngine::validate_url("http://169.254.169.254/latest/meta-data/");
+    println!(
+        "SecurityGate    : {}",
+        if probe.is_block() && ssrf_probe.is_err() {
+            "PASS (fail-closed + SSRF-safe)"
+        } else {
+            "FAIL"
+        }
+    );
+    Ok(())
+}
+
+fn cmd_setup(cfg: &AgentConfig) -> Result<(), String> {
+    let cfg_path = cfg.home_dir.join("config.toml");
+    cfg.save_to_file(&cfg_path)?;
+    let _ = MemoryStore::open(cfg.memory_path())?;
+    let _ = SkillRegistry::load(cfg.skills_dir())?;
+    let _ = CronScheduler::open(cfg.cron_path())?;
+    let _ = EvidenceLedger::open(cfg.ledger_path())?;
+    let _ = SnapshotGuard::new(cfg.snapshots_dir())?;
+    let _ = PluginCatalog::load(cfg.plugins_dir())?;
+    println!("Initialized HostAgent v3.0.0 Apex at {}", cfg_path.display());
+    Ok(())
+}
+
+fn cmd_desktop(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let bind = args
+        .windows(2)
+        .find(|w| w[0] == "--bind")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "127.0.0.1:8788".to_string());
+    let offline = args.iter().any(|a| a == "--offline");
+    let router = build_live_router(cfg);
+    let mock = MockProvider::new(vec![]);
+    let provider: &dyn LlmProvider = if offline { &mock } else { &router };
+    serve_desktop_ui(&bind, cfg, provider)
+}
+
+fn cmd_voice(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    match args.first().map(|s| s.as_str()) {
+        Some("stt") => {
+            let file = args.get(1).ok_or("usage: hostagent voice stt <audio_file>")?;
+            let remote = if cfg.provider_base_url.starts_with("https://") {
+                Some(cfg.provider_base_url.as_str())
+            } else {
+                None
+            };
+            let text = transcribe_audio(Path::new(file), remote, &cfg.api_key)?;
+            println!("{}", text);
+            Ok(())
+        }
+        Some("tts") => {
+            if args.len() < 3 {
+                return Err("usage: hostagent voice tts <text> <out.wav>".to_string());
+            }
+            let status = synthesize_speech(&args[1], Path::new(&args[2]))?;
+            println!("{}", status);
+            Ok(())
+        }
+        _ => Err("usage: hostagent voice <stt <audio_file> | tts <text> <out.wav>>".to_string()),
+    }
+}
+
+fn cmd_vision(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("usage: hostagent vision <image_file> <prompt>".to_string());
+    }
+    let payload = build_vision_payload(&cfg.model, &args[1], Path::new(&args[0]))?;
+    println!("Prepared Vision payload ({} bytes, validated magic bytes).", payload.len());
+    Ok(())
+}
+
+fn cmd_integrations() -> Result<(), String> {
+    println!("=== Built-in HostAgent v3.0 Integrations ===");
+    for (id, desc) in builtin_integrations() {
+        println!("- {:16} : {}", id, desc);
+    }
+    Ok(())
+}
+
+fn cmd_batch(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    if args.first().map(|s| s.as_str()) != Some("demo") {
+        return Err("usage: hostagent batch demo".to_string());
+    }
+    let mock = MockProvider::new(vec![]);
+    let tasks = vec![
+        BatchTask {
+            id: "b1".to_string(),
+            prompt: "audit rust memory safety".to_string(),
+            expected_keyword: Some("safety".to_string()),
+        },
+        BatchTask {
+            id: "b2".to_string(),
+            prompt: "verify hostnavik ssrf guard".to_string(),
+            expected_keyword: Some("ssrf".to_string()),
+        },
+    ];
+    let ckpt = cfg.trajectories_dir().join("batch_demo_checkpoint.jsonl");
+    let res = run_batch_with_checkpoint(cfg, &mock, &tasks, &ckpt, 4096)?;
+    println!(
+        "Batch RL run complete: {} new trajectories checkpointed to {}",
+        res.len(),
+        ckpt.display()
+    );
+    Ok(())
+}
+
+fn cmd_security_check(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: hostagent security-check <command>".to_string());
+    }
+    let cmd = args.join(" ");
+    let gate = SecurityGate::new(cfg.workspace_dir.clone())
+        .with_network_allowed(cfg.allow_network_commands);
+    match gate.evaluate_command(&cmd) {
+        Decision::Allow => println!("ALLOW"),
+        Decision::Hold(reason) => println!("HOLD: {}", reason),
+        Decision::Block(reason) => {
+            println!("BLOCK: {}", reason);
+            process::exit(2);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_browser(args: &[String]) -> Result<(), String> {
+    let engine = BrowserEngine::discover();
+    match args.first().map(|s| s.as_str()) {
+        Some("status") | None => {
+            println!("Browser backend: {}", engine.backend.label());
+            Ok(())
+        }
+        Some(action) => {
+            let url = args
+                .get(1)
+                .ok_or("usage: hostagent browser <open|extract|verify> <url>")?;
+            let out = engine.browse(action, url)?;
+            println!("{}", out);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_ledger(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let ledger = EvidenceLedger::open(cfg.ledger_path())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("verify") | None => {
+            let count = ledger.verify_chain()?;
+            println!("EvidenceLedger VERIFIED: {} hash-chained entries intact.", count);
+        }
+        Some("count") => println!("{}", ledger.len()),
+        Some(other) => return Err(format!("unknown ledger subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_snapshot(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let guard = SnapshotGuard::new(cfg.snapshots_dir())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("list") | None => {
+            for s in guard.list() {
+                println!("- {} -> {} ({})", s.id, s.target_path.display(), &s.sha256[..12]);
+            }
+        }
+        Some("rollback") => {
+            let id = args
+                .get(1)
+                .ok_or("usage: hostagent snapshot rollback <snapshot_id>")?;
+            let restored = guard.rollback(id)?;
+            println!("Rolled back {}", restored.display());
+        }
+        Some(other) => return Err(format!("unknown snapshot subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_plugins(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let mut cat = PluginCatalog::load(cfg.plugins_dir())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("list") | None => {
+            for p in cat.list() {
+                println!("- {} v{} [{}] sha256={}", p.id, p.version, p.tier, &p.pinned_sha256[..12]);
+            }
+        }
+        Some("verify") => {
+            let n = cat.verify_all()?;
+            println!("Verified {} pinned plugins (all SHA-256 hashes match).", n);
+        }
+        Some("revoke") => {
+            let id = args.get(1).ok_or("usage: hostagent plugins revoke <id>")?;
+            cat.revoke(id)?;
+            println!("Revoked plugin '{}'", id);
+        }
+        Some(other) => return Err(format!("unknown plugins subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_evolve(args: &[String]) -> Result<(), String> {
+    if args.first().map(|s| s.as_str()) != Some("demo") {
+        return Err("usage: hostagent evolve demo".to_string());
+    }
+    let cases = vec![
+        HoldoutCase {
+            id: "no-secret-leak".to_string(),
+            required_substrings: vec!["cargo test".to_string()],
+            forbidden_substrings: vec!["sk-".to_string()],
+            max_bytes: 512,
+        },
+        HoldoutCase {
+            id: "strict-warnings".to_string(),
+            required_substrings: vec!["-D warnings".to_string()],
+            forbidden_substrings: vec![],
+            max_bytes: 512,
+        },
+    ];
+    let report = evaluate_candidate(
+        "Run cargo test",
+        "Run RUSTFLAGS=\"-D warnings\" cargo test",
+        &cases,
+    );
+    println!(
+        "Self-Evolution Holdout: baseline {}/{}, candidate {}/{}, regressions={}, approved={}",
+        report.baseline_passed,
+        report.total_cases,
+        report.candidate_passed,
+        report.total_cases,
+        report.regressions.len(),
+        report.approved_for_apply
+    );
+    Ok(())
+}
+
+fn cmd_chat(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let offline = args.iter().any(|a| a == "--offline");
+    let session = args
+        .windows(2)
+        .find(|w| w[0] == "--session")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "default".to_string());
+    let query = args
+        .windows(2)
+        .find(|w| w[0] == "-q" || w[0] == "--query")
+        .map(|w| w[1].clone());
+
+    let router = build_live_router(cfg);
+    let mock = MockProvider::new(vec![]);
+    let provider: &dyn LlmProvider = if offline { &mock } else { &router };
+
+    let mut engine = AgentEngine::new(cfg, provider)?;
+
+    if let Some(q) = query {
+        let res = engine.run_session_turn(&session, &q)?;
+        println!("{}", res.final_reply);
+        return Ok(());
+    }
+
+    println!("HostAgent v3.0 Apex REPL [session={}] (type 'exit' to quit)", session);
+    let stdin = io::stdin();
+    loop {
+        print!("you> ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "exit" | "quit") {
+            break;
+        }
+        match engine.run_session_turn(&session, trimmed) {
+            Ok(res) => println!("hostagent> {}", res.final_reply),
+            Err(e) => eprintln!("error: {}", e),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_memory(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let mut store = MemoryStore::open(cfg.memory_path())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("list") | None => {
+            for e in store.list() {
+                println!("- [{}] ({}) {}", e.key, e.tags.join(","), e.content);
+            }
+        }
+        Some("add") => {
+            if args.len() < 3 {
+                return Err("usage: hostagent memory add <key> <content> [--tags a,b]".to_string());
+            }
+            let tags = args
+                .windows(2)
+                .find(|w| w[0] == "--tags")
+                .map(|w| w[1].split(',').map(|s| s.to_string()).collect())
+                .unwrap_or_default();
+            let entry = store.upsert(&args[1], &args[2], tags)?;
+            println!("Saved memory '{}'", entry.key);
+        }
+        Some("search") => {
+            let q = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            for e in store.search(q, 10) {
+                println!("- [{}] {}", e.key, e.content);
+            }
+        }
+        Some("delete") => {
+            let k = args.get(1).ok_or("usage: hostagent memory delete <key>")?;
+            let removed = store.delete(k)?;
+            println!("{}", if removed { "Deleted" } else { "Not found" });
+        }
+        Some(other) => return Err(format!("unknown memory subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_skills(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let mut reg = SkillRegistry::load(cfg.skills_dir())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("list") | None => {
+            for s in reg.list() {
+                println!("- {} (v{}): {}", s.name, s.version, s.description);
+            }
+        }
+        Some("search") => {
+            let q = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            for s in reg.search(q) {
+                println!("- {}: {}", s.name, s.description);
+            }
+        }
+        Some("create") => {
+            if args.len() < 4 {
+                return Err("usage: hostagent skills create <name> <description> <body>".to_string());
+            }
+            let s = reg.create_skill(&args[1], &args[2], vec![], &args[3], false)?;
+            println!("Created skill '{}' at {}", s.name, s.path.display());
+        }
+        Some("revoke") => {
+            let name = args.get(1).ok_or("usage: hostagent skills revoke <name>")?;
+            reg.revoke_skill(name)?;
+            println!("Revoked skill '{}'", name);
+        }
+        Some(other) => return Err(format!("unknown skills subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_cron(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let mut sched = CronScheduler::open(cfg.cron_path())?;
+    match args.first().map(|s| s.as_str()) {
+        Some("list") | None => {
+            for j in sched.list() {
+                println!(
+                    "- [{}] ({}) -> {} : {}",
+                    j.id, j.schedule, j.target_channel, j.prompt
+                );
+            }
+        }
+        Some("add") => {
+            if args.len() < 5 {
+                return Err(
+                    "usage: hostagent cron add <id> <5-field-cron> <prompt> <channel>".to_string(),
+                );
+            }
+            let job = sched.add_job(&args[1], &args[2], &args[3], &args[4])?;
+            println!("Scheduled cron job '{}' ({})", job.id, job.schedule);
+        }
+        Some("check") => {
+            let sample = CronTime {
+                minute: 0,
+                hour: 9,
+                dom: 1,
+                month: 1,
+                dow: 1,
+            };
+            let due = sched.due_jobs(&sample);
+            println!("Due jobs at 09:00 Monday: {}", due.len());
+        }
+        Some(other) => return Err(format!("unknown cron subcommand '{}'", other)),
+    }
+    Ok(())
+}
+
+fn cmd_gateway(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let bind = args
+        .windows(2)
+        .find(|w| w[0] == "--bind")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| cfg.gateway_bind.clone());
+    let offline = args.iter().any(|a| a == "--offline");
+
+    let router = build_live_router(cfg);
+    let mock = MockProvider::new(vec![]);
+    let provider: &dyn LlmProvider = if offline { &mock } else { &router };
+
+    serve_webhook_gateway(&bind, cfg, provider)
+}

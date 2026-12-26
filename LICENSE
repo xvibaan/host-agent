@@ -1,0 +1,24 @@
+HOST CUSTOM LICENSE v1.0
+Copyright (c) 2026 HOST (ViBAAN / xvibaan). All rights reserved.
+
+1. OWNERSHIP
+   This software, "HostAgent" (including all source code, binaries, schemas,
+   documentation, and associated files), is an original clean-room Rust
+   implementation authored for and owned exclusively by HOST (ViBAAN / xvibaan).
+
+2. PERMITTED USE
+   - Personal, educational, and internal evaluation use is permitted subject to
+     preserving this license notice in all copies.
+   - Commercial redistribution, resale, white-labeling, or hosted SaaS offering
+     requires prior written permission from HOST (ViBAAN / xvibaan).
+
+3. RESTRICTIONS
+   - You may not remove or alter copyright, brand, or ownership notices.
+   - You may not misrepresent the origin of this software or claim authorship.
+
+4. WARRANTY DISCLAIMER
+   THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+   HOST (ViBAAN / xvibaan) BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY
+   ARISING FROM THE USE OF THIS SOFTWARE.

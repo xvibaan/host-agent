@@ -1,0 +1,19 @@
+[package]
+name = "host-agent"
+version = "3.0.0"
+edition = "2021"
+authors = ["ViBAAN (xvibaan) <host@vibaan.local>"]
+license-file = "LICENSE"
+description = "HostAgent v3.0 (Apex Edition) — Pure Rust zero-dependency autonomous AI agent by HOST with built-in Desktop UI, Voice/Vision multimodal pipeline, RL/DPO batch engine, first-party integrations, and xvibaan/hostnavik browser."
+readme = "README.md"
+
+[[bin]]
+name = "hostagent"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
