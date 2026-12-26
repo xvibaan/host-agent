@@ -1,3 +1,5 @@
+# HostAgent v6.0.0 (Titan Edition) — Pure Rust Autonomous AI Agent by HOST
+
 # HostAgent v5.0.0 — Omni Edition (by HOST / ViBAAN)
 
 Clean-room, zero-dependency (`std`-only), fail-closed autonomous AI agent in pure Rust — **HOST Custom License v1.0**.
@@ -31,9 +33,16 @@ RUSTFLAGS="-D warnings" cargo build --release
 ## License
 Licensed under **HOST Custom License v1.0** — see `LICENSE`.
 
-## Keywords
-rust ai agent, autonomous agent, host agent, hostagent, hindi ai agent, telegram ai bot, whatsapp ai bot, mcp client, rag, vector search, whisper, piper tts, stable diffusion, self hosted ai, zero dependency, fail closed, seo, compression, lz77, sitemap, open graph, json-ld
-
-## SEO & Compression
-Built-in `src/seo.rs`: meta tags, OpenGraph, Twitter card, canonical, sitemap.xml, robots.txt, JSON-LD.
-Built-in `src/compression.rs`: RLE compression/decompression for context, files and payloads, zero dependency.
+## What's New in v6.0.0 ("Titan Edition")
+- **OS Computer Use** (`src/computer_use.rs`): Policy-gated desktop screenshot, mouse move/click, keyboard type/combo, scroll (fail-closed opt-in, bounds check, blocked dangerous combos).
+- **22 Messaging Channels + GroupChatGuard** (`src/channels.rs`): Telegram, Discord, Slack, WhatsApp, Signal, iMessage, Google Chat, Matrix, MS Teams, SMS (Twilio), IRC, Mattermost, Nextcloud Talk, Nostr, Twitch, Feishu, LINE, WeChat, QQ Bot, Zalo, X/Twitter, A2A + mention-gating, bot-loop protection, streaming chunker, typing indicator.
+- **Realtime Voice Calls & Live Meeting Bridges** (`src/voice_meetings.rs`): Twilio TwiML + outbound call planner, Talk Mode realtime session, Voice Wake, plus Google Meet, Zoom, FaceTime, MS Teams Meetings, Slack Huddles, Discord Voice.
+- **Video & Music Generation** (`src/media_gen.rs`): ComfyUI, Fal, Runway, PixVerse video adapters + local ComfyUI/HTTP music generation.
+- **Multi-Machine Nodes & Cloud Workers** (`src/cluster.rs`): Paired desktop/server peer nodes (SSH/HTTP), Bonjour/mDNS (`_hostagent._tcp.local`), Cloud Worker profiles.
+- **Reverse MCP Server & A2A/ACP Protocol** (`src/reverse_mcp.rs`): Expose HostAgent as a JSON-RPC 2.0 MCP server (`hostagent mcp-serve` & HTTP `/mcp`) + `/.well-known/agent.json` A2A Agent Card.
+- **10-Engine Web Search & Email Triggers** (`src/web_search.rs`): Brave, DuckDuckGo, Exa, Firecrawl, Tavily, Perplexity, SearXNG, Gemini, Grok, OllamaWebSearch + Gmail PubSub & IMAP triggers.
+- **Smart Home, 1Password SecretRef, OAuth PKCE & Policy-as-Code** (`src/ecosystem_ops.rs`): Philips Hue, Home Assistant, HomeKit, `op://`/`env://`/`file://` SecretRef, OAuth2 PKCE, PolicyEngine.
+- **Interactive Onboard Wizard, ANSI TUI, Native Installers & Auto-Updater** (`src/ux_packaging.rs`): `hostagent onboard`, `hostagent tui`, `.deb`/`AppImage`/`systemd`/`install.sh`/`install.ps1` generators, SHA-256 update verifier.
+- **Observability, Postgres DDL & Extended Sandboxing** (`src/observability.rs`, `src/sandbox.rs`): OpenTelemetry OTLP JSON, Prometheus `/metrics`, PostgreSQL + `pgvector` DDL, plus Docker/Podman/SSH/Windows Container sandboxes alongside `bwrap`/`firejail`.
+- **Lifecycle Hooks, Workflow Pipelines, `SOUL.md` & Active Memory Compaction** (`src/workflows.rs`): `SOUL.md`/`AGENTS.md`/`USER.md`, event hooks, Lobster-style multi-step pipelines, automatic token-budget compaction & memory flush.
+- **Upgraded Titan Control UI** (`src/desktop.rs`): Serves `/metrics`, `/.well-known/agent.json`, `/mcp`, progress cards, and live status.

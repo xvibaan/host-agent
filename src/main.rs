@@ -1,6 +1,16 @@
-//! HostAgent v5.0.0 ("Omni Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
+//! HostAgent v6.0.0 ("Titan Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
 
 use host_agent::agent::AgentEngine;
+use host_agent::channels::SUPPORTED_CHANNEL_NAMES;
+use host_agent::cluster::{bonjour_service_record, default_cloud_worker_profiles, NodeRegistry};
+use host_agent::computer_use::{probe_desktop_tools, ComputerUseController, ComputerUsePolicy, DesktopAction};
+use host_agent::ecosystem_ops::PolicyEngine;
+use host_agent::observability::{postgres_schema_ddl, render_prometheus_metrics};
+use host_agent::reverse_mcp::{build_a2a_agent_card, serve_mcp_stdio};
+use host_agent::ux_packaging::{generate_installer_bundle, run_onboarding_wizard, run_tui};
+use host_agent::voice_meetings::{build_twilio_twiml, plan_meeting_join, MeetingPlatform};
+use host_agent::web_search::SearchEngine;
+use host_agent::workflows::ensure_default_persona_files;
 use host_agent::bots::{native_bots_status, run_telegram_polling_bot};
 use host_agent::browser::BrowserEngine;
 use host_agent::community_catalog::{
@@ -42,9 +52,23 @@ fn main() {
         return;
     }
 
-    let cfg = AgentConfig::resolve_default();
+    let mut cfg = AgentConfig::resolve_default();
     let res = match args[0].as_str() {
         "doctor" => cmd_doctor(&cfg),
+        "onboard" => run_onboarding_wizard(&mut cfg),
+        "tui" => cmd_tui(&cfg, &args[1..]),
+        "mcp-serve" => serve_mcp_stdio(&cfg),
+        "a2a-card" => { println!("{}", build_a2a_agent_card(&cfg, "http://127.0.0.1:8788")); Ok(()) }
+        "channels" => { println!("Supported channels ({}): {}", SUPPORTED_CHANNEL_NAMES.len(), SUPPORTED_CHANNEL_NAMES.join(", ")); Ok(()) }
+        "computer-use" => cmd_computer_use(&cfg, &args[1..]),
+        "search" => cmd_search(&args[1..]),
+        "nodes" => cmd_nodes(&cfg, &args[1..]),
+        "metrics" => { println!("{}", render_prometheus_metrics()); Ok(()) }
+        "postgres-ddl" => { println!("{}", postgres_schema_ddl()); Ok(()) }
+        "package" => cmd_package(&args[1..]),
+        "persona" => ensure_default_persona_files(&cfg.home_dir).map(|_| println!("Initialized SOUL.md, AGENTS.md, USER.md in {}", cfg.home_dir.display())),
+        "policy" => cmd_policy(&args[1..]),
+        "voice-call" => cmd_voice_call(&args[1..]),
         "setup" => cmd_setup(&cfg),
         "security-check" => cmd_security_check(&cfg, &args[1..]),
         "chat" => cmd_chat(&cfg, &args[1..]),
@@ -86,7 +110,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "HostAgent v5.0.0 (Omni Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
+        "HostAgent v6.0.0 (Titan Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
          License: HOST Custom License v1.0 | Browsers: xvibaan/hostnavik + Playwright\n\n\
          USAGE:\n\
            hostagent doctor | setup | desktop [--bind 127.0.0.1:8788] [--offline]\n\
@@ -126,13 +150,14 @@ fn build_live_router(cfg: &AgentConfig) -> FailoverRouter {
 }
 
 fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
-    println!("=== HostAgent v5.0.0 Omni Doctor ===");
+    println!("=== HostAgent v6.0.0 Titan Doctor ===");
     println!("Agent Name        : {}", cfg.agent_name);
     println!("Primary Provider  : {} ({})", cfg.provider_base_url, cfg.model);
     println!("Active Browser    : {}", BrowserEngine::discover().backend.label());
     println!("OS Shell Sandbox  : {}", OsSandbox::discover(cfg.allow_network_commands, false).kind.label());
     println!("Community Catalog : {} curated plugins (12 categories)", catalog_count());
-    println!("Native Bots       : 5 runtimes (Telegram, Discord, Slack, WhatsApp, Signal)");
+    println!("Channels & Bots   : {} channels + 5 native bot runtimes + GroupChatGuard", SUPPORTED_CHANNEL_NAMES.len());
+    println!("Protocols         : Reverse MCP Server + A2A/ACP + 10-Engine Web Search + Computer Use");
     println!("Desktop UI        : built-in (`hostagent desktop --bind 127.0.0.1:8788`)");
     println!("Telemetry         : {} (enforced off)", cfg.telemetry_enabled);
 
@@ -185,7 +210,7 @@ fn cmd_setup(cfg: &AgentConfig) -> Result<(), String> {
     let _ = EvidenceLedger::open(cfg.ledger_path())?;
     let _ = SnapshotGuard::new(cfg.snapshots_dir())?;
     let _ = PluginCatalog::load(cfg.plugins_dir())?;
-    println!("Initialized HostAgent v5.0.0 Omni at {}", cfg_path.display());
+    println!("Initialized HostAgent v6.0.0 Titan at {}", cfg_path.display());
     Ok(())
 }
 
@@ -811,4 +836,110 @@ fn cmd_gateway(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
     let provider: &dyn LlmProvider = if offline { &mock } else { &router };
 
     serve_webhook_gateway(&bind, cfg, provider)
+}
+
+
+fn cmd_tui(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let offline = args.iter().any(|a| a == "--offline");
+    if offline {
+        let mock = MockProvider::new(vec!["[offline-tui] HostAgent v6.0.0 Titan ready.".to_string()]);
+        run_tui(cfg, &mock)
+    } else {
+        let router = build_live_router(cfg);
+        run_tui(cfg, &router)
+    }
+}
+
+fn cmd_computer_use(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    match args.first().map(|s| s.as_str()) {
+        Some("status") | None => {
+            for (tool, ok) in probe_desktop_tools() {
+                println!("- {:10}: {}", tool, if ok { "READY" } else { "NOT FOUND" });
+            }
+            Ok(())
+        }
+        Some("plan-move") => {
+            let x: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100);
+            let y: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+            let mut pol = ComputerUsePolicy::default();
+            pol.enabled = true;
+            let ctrl = ComputerUseController::new(pol, cfg.workspace_dir.clone());
+            let plan = ctrl.plan(&DesktopAction::MouseMove { x, y })?;
+            println!("Plan: {} {} ({})", plan.program, plan.args.join(" "), plan.description);
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown computer-use subcommand '{}'", other)),
+    }
+}
+
+fn cmd_search(args: &[String]) -> Result<(), String> {
+    let engine = args.first().map(|s| s.as_str()).unwrap_or("duckduckgo");
+    let query = args.get(1).ok_or("usage: hostagent search <duckduckgo|brave|searxng|tavily|exa> <query>")?;
+    let eng = match engine {
+        "duckduckgo" => SearchEngine::DuckDuckGo,
+        "brave" => SearchEngine::Brave { api_key: env::var("BRAVE_API_KEY").unwrap_or_default() },
+        "tavily" => SearchEngine::Tavily { api_key: env::var("TAVILY_API_KEY").unwrap_or_default() },
+        "exa" => SearchEngine::Exa { api_key: env::var("EXA_API_KEY").unwrap_or_default() },
+        "searxng" => SearchEngine::SearXng { base_url: env::var("SEARXNG_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into()) },
+        other => return Err(format!("unsupported quick search engine '{}'", other)),
+    };
+    let plan = eng.plan(query, 5)?;
+    println!("Search plan [{}]: {} {}", plan.engine_name, plan.method, plan.url);
+    Ok(())
+}
+
+fn cmd_nodes(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let reg = NodeRegistry::load(cfg.home_dir.join("nodes.json"))?;
+    match args.first().map(|s| s.as_str()) {
+        Some("bonjour") => {
+            println!("{}", bonjour_service_record(&cfg.agent_name, 8788));
+            Ok(())
+        }
+        Some("workers") => {
+            for w in default_cloud_worker_profiles() {
+                println!("- {:20} [{}] image={} region={} ({}c/{}MB)", w.name, w.provider, w.warm_image, w.region, w.cpu_cores, w.ram_mb);
+            }
+            Ok(())
+        }
+        Some("list") | None => {
+            println!("Registered peer nodes: {}", reg.list().len());
+            for n in reg.list() {
+                println!("- {} ({}) os={}", n.id, n.hostname, n.os);
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown nodes subcommand '{}'", other)),
+    }
+}
+
+fn cmd_package(args: &[String]) -> Result<(), String> {
+    let kind = args.first().map(|s| s.as_str()).unwrap_or("deb");
+    println!("{}", generate_installer_bundle(kind, "6.0.0")?);
+    Ok(())
+}
+
+fn cmd_policy(args: &[String]) -> Result<(), String> {
+    let scope = args.get(1).map(|s| s.as_str()).unwrap_or("shell");
+    let action = args.get(2).map(|s| s.as_str()).unwrap_or("ls");
+    let pe = PolicyEngine::default_hardened();
+    println!("Policy evaluate({}: {}) => {:?}", scope, action, pe.evaluate(scope, action));
+    Ok(())
+}
+
+fn cmd_voice_call(args: &[String]) -> Result<(), String> {
+    match args.first().map(|s| s.as_str()) {
+        Some("twiml") => {
+            let greeting = args.get(1).map(|s| s.as_str()).unwrap_or("Namaste from HostAgent");
+            println!("{}", build_twilio_twiml(greeting, None));
+            Ok(())
+        }
+        Some("meeting") => {
+            let plat = MeetingPlatform::parse(args.get(1).map(|s| s.as_str()).unwrap_or("google-meet"))?;
+            let room = args.get(2).map(|s| s.as_str()).unwrap_or("https://meet.google.com/demo");
+            let plan = plan_meeting_join(plat, room, true, true)?;
+            println!("{}", plan.descriptor_json);
+            Ok(())
+        }
+        _ => Err("usage: hostagent voice-call <twiml <greeting> | meeting <platform> <room>>".to_string()),
+    }
 }
