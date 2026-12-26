@@ -30,3 +30,10 @@ RUSTFLAGS="-D warnings" cargo build --release
 
 ## License
 Licensed under **HOST Custom License v1.0** — see `LICENSE`.
+
+## Keywords
+rust ai agent, autonomous agent, host agent, hostagent, hindi ai agent, telegram ai bot, whatsapp ai bot, mcp client, rag, vector search, whisper, piper tts, stable diffusion, self hosted ai, zero dependency, fail closed, seo, compression, lz77, sitemap, open graph, json-ld
+
+## SEO & Compression
+Built-in `src/seo.rs`: meta tags, OpenGraph, Twitter card, canonical, sitemap.xml, robots.txt, JSON-LD.
+Built-in `src/compression.rs`: RLE compression/decompression for context, files and payloads, zero dependency.
