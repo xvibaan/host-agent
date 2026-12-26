@@ -1,6 +1,6 @@
 [package]
 name = "host-agent"
-version = "7.1.0"
+version = "7.3.0"
 edition = "2021"
 authors = ["ViBAAN (xvibaan) <host@vibaan.local>"]
 license-file = "LICENSE"
