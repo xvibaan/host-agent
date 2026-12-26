@@ -1,3 +1,5 @@
+# HostAgent v7.0.0 (Autonome Edition) — Pure Rust Self-Learning Autonomous AI Agent by HOST
+
 # HostAgent v6.0.0 (Titan Edition) — Pure Rust Autonomous AI Agent by HOST
 
 # HostAgent v5.0.0 — Omni Edition (by HOST / ViBAAN)
@@ -46,3 +48,8 @@ Licensed under **HOST Custom License v1.0** — see `LICENSE`.
 - **Observability, Postgres DDL & Extended Sandboxing** (`src/observability.rs`, `src/sandbox.rs`): OpenTelemetry OTLP JSON, Prometheus `/metrics`, PostgreSQL + `pgvector` DDL, plus Docker/Podman/SSH/Windows Container sandboxes alongside `bwrap`/`firejail`.
 - **Lifecycle Hooks, Workflow Pipelines, `SOUL.md` & Active Memory Compaction** (`src/workflows.rs`): `SOUL.md`/`AGENTS.md`/`USER.md`, event hooks, Lobster-style multi-step pipelines, automatic token-budget compaction & memory flush.
 - **Upgraded Titan Control UI** (`src/desktop.rs`): Serves `/metrics`, `/.well-known/agent.json`, `/mcp`, progress cards, and live status.
+
+## What's New in v7.0.0 ("Autonome Edition")
+- **Khud Seekhkar Skill Banana (`AutoSkillSynthesizer`)**: Automatically extracts verified multi-step runs into reusable `SKILL.md` skills and registers them in `SkillRegistry` (`hostagent auto-skill` or automatic on goal completion).
+- **Galti Se Seekhna (`MistakeJournal`)**: Persists error signatures + verified fixes in `mistakes.jsonl`, deduplicates repeat hits, and auto-injects past pitfalls as guardrails before future tasks (`hostagent mistakes`).
+- **Bina Ruke Poora Kaam Khud Khatam Karna (`AutonomousGoalRunner`)**: Decomposes goals into steps, checkpoints every step atomically (`goals/<id>.json`), self-heals on step failures with reflection retries, finishes all steps end-to-end, and crystallizes a new skill (`hostagent auto "<goal>"`).
