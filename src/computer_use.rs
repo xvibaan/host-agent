@@ -78,6 +78,30 @@ pub struct ComputerUseController {
     pub gate: SecurityGate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayBackend {
+    LinuxX11,
+    LinuxWayland,
+    MacOs,
+    Windows,
+}
+
+impl DisplayBackend {
+    pub fn detect() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false)
+            && find_bin("ydotool").is_some()
+        {
+            Self::LinuxWayland
+        } else {
+            Self::LinuxX11
+        }
+    }
+}
+
 impl ComputerUseController {
     pub fn new(policy: ComputerUsePolicy, workspace: PathBuf) -> Self {
         Self {
@@ -87,6 +111,14 @@ impl ComputerUseController {
     }
 
     pub fn plan(&self, action: &DesktopAction) -> Result<DesktopCommandPlan, String> {
+        self.plan_for_backend(action, DisplayBackend::detect())
+    }
+
+    pub fn plan_for_backend(
+        &self,
+        action: &DesktopAction,
+        backend: DisplayBackend,
+    ) -> Result<DesktopCommandPlan, String> {
         if !self.policy.enabled {
             return Err("BLOCKED: OS Computer Use is disabled by default (enable ComputerUsePolicy explicitly)".to_string());
         }
@@ -95,12 +127,28 @@ impl ComputerUseController {
             DesktopAction::Screenshot { output_rel_path } => {
                 let out_path = self.gate.confine_path(output_rel_path)?;
                 let out_str = out_path.to_string_lossy().to_string();
-                let (prog, args) = if cfg!(target_os = "macos") {
-                    ("screencapture".to_string(), vec!["-x".to_string(), out_str])
-                } else if find_bin("grim").is_some() {
-                    ("grim".to_string(), vec![out_str])
-                } else {
-                    ("scrot".to_string(), vec![out_str])
+                let (prog, args) = match backend {
+                    DisplayBackend::MacOs => ("screencapture".to_string(), vec!["-x".to_string(), out_str]),
+                    DisplayBackend::LinuxWayland => ("grim".to_string(), vec![out_str]),
+                    DisplayBackend::Windows => (
+                        "powershell.exe".to_string(),
+                        vec![
+                            "-NoProfile".to_string(),
+                            "-NonInteractive".to_string(),
+                            "-Command".to_string(),
+                            format!(
+                                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save('{}')",
+                                out_str.replace('\'', "''")
+                            ),
+                        ],
+                    ),
+                    DisplayBackend::LinuxX11 => {
+                        if find_bin("grim").is_some() {
+                            ("grim".to_string(), vec![out_str])
+                        } else {
+                            ("scrot".to_string(), vec![out_str])
+                        }
+                    }
                 };
                 Ok(DesktopCommandPlan {
                     program: prog,
@@ -110,23 +158,80 @@ impl ComputerUseController {
             }
             DesktopAction::MouseMove { x, y } => {
                 self.check_bounds(*x, *y)?;
+                let (prog, args) = match backend {
+                    DisplayBackend::LinuxX11 => (
+                        "xdotool".to_string(),
+                        vec!["mousemove".to_string(), x.to_string(), y.to_string()],
+                    ),
+                    DisplayBackend::LinuxWayland => (
+                        "ydotool".to_string(),
+                        vec!["mousemove".to_string(), "--absolute".to_string(), "-x".to_string(), x.to_string(), "-y".to_string(), y.to_string()],
+                    ),
+                    DisplayBackend::MacOs => (
+                        "cliclick".to_string(),
+                        vec![format!("m:{},{}", x, y)],
+                    ),
+                    DisplayBackend::Windows => (
+                        "powershell.exe".to_string(),
+                        vec![
+                            "-NoProfile".to_string(),
+                            "-NonInteractive".to_string(),
+                            "-Command".to_string(),
+                            format!("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({}, {})", x, y),
+                        ],
+                    ),
+                };
                 Ok(DesktopCommandPlan {
-                    program: "xdotool".to_string(),
-                    args: vec!["mousemove".to_string(), x.to_string(), y.to_string()],
+                    program: prog,
+                    args,
                     description: format!("move mouse to ({}, {})", x, y),
                 })
             }
             DesktopAction::MouseClick { x, y, button } => {
                 self.check_bounds(*x, *y)?;
+                let (prog, args) = match backend {
+                    DisplayBackend::LinuxX11 => (
+                        "xdotool".to_string(),
+                        vec![
+                            "mousemove".to_string(),
+                            x.to_string(),
+                            y.to_string(),
+                            "click".to_string(),
+                            button.x11_code().to_string(),
+                        ],
+                    ),
+                    DisplayBackend::LinuxWayland => {
+                        let code = match button {
+                            MouseButton::Left => "0xC0",
+                            MouseButton::Right => "0xC1",
+                            MouseButton::Middle => "0xC2",
+                        };
+                        (
+                            "ydotool".to_string(),
+                            vec!["mousemove".to_string(), "--absolute".to_string(), "-x".to_string(), x.to_string(), "-y".to_string(), y.to_string(), "click".to_string(), code.to_string()],
+                        )
+                    }
+                    DisplayBackend::MacOs => {
+                        let cmd = match button {
+                            MouseButton::Left => format!("c:{},{}", x, y),
+                            MouseButton::Right => format!("rc:{},{}", x, y),
+                            MouseButton::Middle => format!("c:{},{}", x, y),
+                        };
+                        ("cliclick".to_string(), vec![cmd])
+                    }
+                    DisplayBackend::Windows => (
+                        "powershell.exe".to_string(),
+                        vec![
+                            "-NoProfile".to_string(),
+                            "-NonInteractive".to_string(),
+                            "-Command".to_string(),
+                            format!("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({}, {})", x, y),
+                        ],
+                    ),
+                };
                 Ok(DesktopCommandPlan {
-                    program: "xdotool".to_string(),
-                    args: vec![
-                        "mousemove".to_string(),
-                        x.to_string(),
-                        y.to_string(),
-                        "click".to_string(),
-                        button.x11_code().to_string(),
-                    ],
+                    program: prog,
+                    args,
                     description: format!("click {:?} at ({}, {})", button, x, y),
                 })
             }
@@ -141,14 +246,32 @@ impl ComputerUseController {
                 if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
                     return Err("BLOCKED: control characters not allowed in KeyType".to_string());
                 }
+                let (prog, args) = match backend {
+                    DisplayBackend::LinuxX11 => (
+                        "xdotool".to_string(),
+                        vec!["type".to_string(), "--clearmodifiers".to_string(), "--".to_string(), text.clone()],
+                    ),
+                    DisplayBackend::LinuxWayland => (
+                        "ydotool".to_string(),
+                        vec!["type".to_string(), "--".to_string(), text.clone()],
+                    ),
+                    DisplayBackend::MacOs => (
+                        "osascript".to_string(),
+                        vec!["-e".to_string(), format!("tell application \"System Events\" to keystroke \"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))],
+                    ),
+                    DisplayBackend::Windows => (
+                        "powershell.exe".to_string(),
+                        vec![
+                            "-NoProfile".to_string(),
+                            "-NonInteractive".to_string(),
+                            "-Command".to_string(),
+                            format!("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{}')", text.replace('\'', "''")),
+                        ],
+                    ),
+                };
                 Ok(DesktopCommandPlan {
-                    program: "xdotool".to_string(),
-                    args: vec![
-                        "type".to_string(),
-                        "--clearmodifiers".to_string(),
-                        "--".to_string(),
-                        text.clone(),
-                    ],
+                    program: prog,
+                    args,
                     description: format!("type {} chars into focused window", text.len()),
                 })
             }
@@ -160,23 +283,59 @@ impl ComputerUseController {
                 if self.policy.blocked_combos.iter().any(|b| b == &norm) {
                     return Err(format!("BLOCKED: dangerous key combo '{}'", combo));
                 }
+                let (prog, args) = match backend {
+                    DisplayBackend::LinuxX11 => (
+                        "xdotool".to_string(),
+                        vec!["key".to_string(), "--clearmodifiers".to_string(), combo.trim().to_string()],
+                    ),
+                    DisplayBackend::LinuxWayland => (
+                        "ydotool".to_string(),
+                        vec!["key".to_string(), combo.trim().to_string()],
+                    ),
+                    DisplayBackend::MacOs => (
+                        "osascript".to_string(),
+                        vec!["-e".to_string(), format!("tell application \"System Events\" to keystroke \"{}\"", combo.trim().replace('"', ""))],
+                    ),
+                    DisplayBackend::Windows => (
+                        "powershell.exe".to_string(),
+                        vec![
+                            "-NoProfile".to_string(),
+                            "-NonInteractive".to_string(),
+                            "-Command".to_string(),
+                            format!("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{}')", combo.trim().replace('\'', "''")),
+                        ],
+                    ),
+                };
                 Ok(DesktopCommandPlan {
-                    program: "xdotool".to_string(),
-                    args: vec!["key".to_string(), "--clearmodifiers".to_string(), combo.trim().to_string()],
+                    program: prog,
+                    args,
                     description: format!("press key combo '{}'", combo.trim()),
                 })
             }
             DesktopAction::Scroll { delta_y } => {
                 let btn = if *delta_y >= 0 { "4" } else { "5" };
                 let repeat = delta_y.unsigned_abs().clamp(1, 20).to_string();
+                let (prog, args) = match backend {
+                    DisplayBackend::LinuxX11 => (
+                        "xdotool".to_string(),
+                        vec!["click".to_string(), "--repeat".to_string(), repeat, btn.to_string()],
+                    ),
+                    DisplayBackend::LinuxWayland => (
+                        "ydotool".to_string(),
+                        vec!["mousemove".to_string(), "-w".to_string(), "-y".to_string(), delta_y.to_string()],
+                    ),
+                    DisplayBackend::MacOs => (
+                        "cliclick".to_string(),
+                        vec![format!("kp:{}", if *delta_y >= 0 { "arrow-up" } else { "arrow-down" })],
+                    ),
+                    DisplayBackend::Windows => (
+                        "powershell.exe".to_string(),
+                        vec!["-NoProfile".to_string(), "-NonInteractive".to_string(), "-Command".to_string(), "Add-Type -AssemblyName System.Windows.Forms".to_string()],
+                    ),
+                };
                 Ok(DesktopCommandPlan {
-                    program: "xdotool".to_string(),
-                    args: vec![
-                        "click".to_string(),
-                        "--repeat".to_string(),
-                        repeat,
-                        btn.to_string(),
-                    ],
+                    program: prog,
+                    args,
                     description: format!("scroll delta_y={}", delta_y),
                 })
             }
@@ -226,6 +385,10 @@ fn find_bin(name: &str) -> Option<PathBuf> {
         if Path::new(&p).is_file() {
             return Some(p);
         }
+        let exe = dir.join(format!("{}.exe", name));
+        if Path::new(&exe).is_file() {
+            return Some(exe);
+        }
     }
     None
 }
@@ -269,5 +432,22 @@ mod tests {
                 output_rel_path: "../../etc/evil.png".to_string()
             })
             .is_err());
+    }
+
+    #[test]
+    fn computer_use_plans_wayland_macos_and_windows_backends() {
+        let ws = std::env::temp_dir();
+        let mut policy = ComputerUsePolicy::default();
+        policy.enabled = true;
+        let ctrl = ComputerUseController::new(policy, ws);
+
+        let wl = ctrl.plan_for_backend(&DesktopAction::MouseMove { x: 10, y: 20 }, DisplayBackend::LinuxWayland).unwrap();
+        assert_eq!(wl.program, "ydotool");
+
+        let mac = ctrl.plan_for_backend(&DesktopAction::KeyType { text: "hi".to_string() }, DisplayBackend::MacOs).unwrap();
+        assert_eq!(mac.program, "osascript");
+
+        let win = ctrl.plan_for_backend(&DesktopAction::MouseMove { x: 10, y: 20 }, DisplayBackend::Windows).unwrap();
+        assert_eq!(win.program, "powershell.exe");
     }
 }

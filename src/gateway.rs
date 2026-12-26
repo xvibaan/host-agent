@@ -8,6 +8,8 @@ use crate::provider::LlmProvider;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 pub const MAX_GATEWAY_MESSAGE_BYTES: usize = 100_000;
 
@@ -88,12 +90,25 @@ pub fn serve_webhook_gateway(
 ) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("failed to bind gateway on {}: {}", bind_addr, e))?;
-    println!("HostAgent v2.0 Gateway listening on http://{}", bind_addr);
-    for stream in listener.incoming() {
-        if let Ok(conn) = stream {
-            let _ = handle_http_connection(conn, config, provider);
+    println!("HostAgent v7.2.0 Concurrent Gateway listening on http://{}", bind_addr);
+    let active = AtomicUsize::new(0);
+    let max_concurrent: usize = 16;
+    thread::scope(|scope| {
+        for stream in listener.incoming() {
+            if let Ok(mut conn) = stream {
+                if active.load(Ordering::SeqCst) >= max_concurrent {
+                    let _ = write_http_json(&mut conn, 503, r#"{"error":"gateway_busy"}"#);
+                    continue;
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                let active_ref = &active;
+                scope.spawn(move || {
+                    let _ = handle_http_connection(conn, config, provider);
+                    active_ref.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
         }
-    }
+    });
     Ok(())
 }
 
@@ -108,7 +123,7 @@ fn handle_http_connection(
     let first_line = req.lines().next().unwrap_or("");
 
     if first_line.starts_with("GET /health") {
-        let body = r#"{"status":"ok","agent":"HostAgent","version":"2.0.0"}"#;
+        let body = r#"{"status":"ok","agent":"HostAgent","version":"7.3.0"}"#;
         return write_http_json(&mut stream, 200, body);
     }
 

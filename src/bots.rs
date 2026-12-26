@@ -15,7 +15,8 @@ use crate::gateway::MAX_GATEWAY_MESSAGE_BYTES;
 use crate::json::parse_json;
 use crate::provider::LlmProvider;
 use crate::security::redact_secrets;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeBotKind {
@@ -237,9 +238,19 @@ pub fn run_telegram_polling_bot(
             bot_token.trim(),
             offset
         );
-        let out = Command::new("curl")
-            .args(["-fsS", "--max-time", "25", &url])
-            .output()
+        let cfg_stdin = format!("url = \"{}\"\nmax-time = 25\n", url.replace('\\', "\\\\").replace('"', "\\\""));
+        let mut child = Command::new("curl")
+            .args(["-fsS", "-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("telegram poll curl spawn failed: {}", e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg_stdin.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
             .map_err(|e| format!("telegram poll curl failed: {}", e))?;
         if !out.status.success() {
             let err = redact_secrets(&String::from_utf8_lossy(&out.stderr));

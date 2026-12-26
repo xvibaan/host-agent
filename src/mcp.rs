@@ -14,6 +14,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 pub const MAX_MCP_SERVERS: usize = 6;
 
@@ -82,6 +85,16 @@ impl McpRegistry {
         tool_name: &str,
         arguments: BTreeMap<String, JsonValue>,
     ) -> Result<String, String> {
+        self.call_tool_with_timeout(server_name, tool_name, arguments, 30)
+    }
+
+    pub fn call_tool_with_timeout(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: BTreeMap<String, JsonValue>,
+        timeout_secs: u64,
+    ) -> Result<String, String> {
         let spec = self
             .servers
             .get(server_name)
@@ -128,21 +141,49 @@ impl McpRegistry {
                     .stdout
                     .take()
                     .ok_or_else(|| "MCP stdio failed to capture stdout".to_string())?;
-                let mut reader = BufReader::new(stdout);
+                let (tx, rx) = mpsc::channel::<Result<String, String>>();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stdout);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if tx.send(Ok(line)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                });
+                let wait_dur = Duration::from_secs(timeout_secs.max(1));
 
                 // Step 1: MCP JSON-RPC `initialize` handshake
                 let init_req = build_mcp_initialize_json(1);
                 writeln!(stdin, "{}", init_req).map_err(|e| format!("MCP init write failed: {}", e))?;
                 let _ = stdin.flush();
 
-                let mut init_resp = String::new();
-                let n1 = reader
-                    .read_line(&mut init_resp)
-                    .map_err(|e| format!("MCP init read failed: {}", e))?;
-                if n1 == 0 {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("MCP stdio server closed before responding to initialize".to_string());
+                match rx.recv_timeout(wait_dur) {
+                    Ok(Ok(_init_resp)) => {}
+                    Ok(Err(e)) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("MCP init read failed: {}", e));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("MCP stdio server timed out after {}s on initialize", timeout_secs));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("MCP stdio server closed before responding to initialize".to_string());
+                    }
                 }
 
                 // Step 2: `notifications/initialized`
@@ -153,19 +194,29 @@ impl McpRegistry {
                 writeln!(stdin, "{}", rpc_body).map_err(|e| format!("MCP tools/call write failed: {}", e))?;
                 let _ = stdin.flush();
 
-                // Read single JSON-RPC response line (never wait for long-running server to exit)
-                let mut call_resp = String::new();
-                let n2 = reader
-                    .read_line(&mut call_resp)
-                    .map_err(|e| format!("MCP tools/call read failed: {}", e))?;
+                // Read single JSON-RPC response line with hard timeout
+                let call_resp = match rx.recv_timeout(wait_dur) {
+                    Ok(Ok(line)) => line,
+                    Ok(Err(e)) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("MCP tools/call read failed: {}", e));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("MCP stdio server timed out after {}s on tools/call", timeout_secs));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("MCP stdio server closed before returning tools/call response".to_string());
+                    }
+                };
 
                 drop(stdin);
                 let _ = child.kill();
                 let _ = child.wait();
-
-                if n2 == 0 {
-                    return Err("MCP stdio server closed before returning tools/call response".to_string());
-                }
                 Ok(redact_secrets(call_resp.trim()))
             }
         }
@@ -184,7 +235,7 @@ impl McpRegistry {
 pub fn build_mcp_initialize_json(id: i64) -> String {
     let mut client = BTreeMap::new();
     client.insert("name".to_string(), JsonValue::String("hostagent".to_string()));
-    client.insert("version".to_string(), JsonValue::String("7.1.0".to_string()));
+    client.insert("version".to_string(), JsonValue::String("7.3.0".to_string()));
     let mut params = BTreeMap::new();
     params.insert("protocolVersion".to_string(), JsonValue::String("2025-03-26".to_string()));
     params.insert("capabilities".to_string(), JsonValue::Object(BTreeMap::new()));
@@ -372,5 +423,25 @@ mod tests {
         let resp = reg.call_tool("mock-long-running", "demo", args).unwrap();
         assert!(resp.contains("\"limit\": 42") || resp.contains("\"limit\":42"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mcp_stdio_times_out_cleanly_on_silent_server() {
+        let dir = std::env::temp_dir().join(format!("hostagent_mcp_to_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut reg = McpRegistry::open(dir.join("mcp.jsonl")).unwrap();
+        reg.register(McpServerSpec {
+            name: "silent-mcp".to_string(),
+            transport: McpTransport::Stdio {
+                command: "python3".to_string(),
+                args: vec!["-c".to_string(), "import time; time.sleep(10)".to_string()],
+            },
+        })
+        .unwrap();
+        let err = reg
+            .call_tool_with_timeout("silent-mcp", "ping", BTreeMap::new(), 1)
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected err: {}", err);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -129,6 +129,7 @@ impl OpenAiCompatProvider {
         payload.insert("model".to_string(), JsonValue::String(self.model.clone()));
         payload.insert("messages".to_string(), JsonValue::Array(json_msgs));
         payload.insert("temperature".to_string(), JsonValue::Number(0.2));
+        payload.insert("tools".to_string(), JsonValue::Array(default_openai_tools_schema()));
         JsonValue::Object(payload).to_compact_string()
     }
 
@@ -480,6 +481,44 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+
+fn default_openai_tools_schema() -> Vec<JsonValue> {
+    let specs = [
+        ("shell_exec", "Run a SecurityGate-validated command inside the OS sandbox", "command"),
+        ("file_read", "Read a file inside the confined workspace", "path"),
+        ("file_write", "Write a file atomically inside the confined workspace", "path"),
+        ("web_search", "Search the live internet (DuckDuckGo/SearXNG/Brave/Tavily)", "query"),
+        ("browser_open", "Open a public URL in HostNavik/Playwright (SSRF-safe)", "url"),
+        ("browser_extract", "Extract live text content from a public URL", "url"),
+        ("memory_write", "Persist a note into atomic long-term memory", "content"),
+        ("memory_read", "Search atomic long-term memory", "query"),
+    ];
+    specs
+        .iter()
+        .map(|(name, desc, req_arg)| {
+            let mut arg_prop = BTreeMap::new();
+            arg_prop.insert("type".to_string(), JsonValue::String("string".to_string()));
+            let mut props = BTreeMap::new();
+            props.insert((*req_arg).to_string(), JsonValue::Object(arg_prop));
+            let mut params = BTreeMap::new();
+            params.insert("type".to_string(), JsonValue::String("object".to_string()));
+            params.insert("properties".to_string(), JsonValue::Object(props));
+            params.insert(
+                "required".to_string(),
+                JsonValue::Array(vec![JsonValue::String((*req_arg).to_string())]),
+            );
+            let mut func = BTreeMap::new();
+            func.insert("name".to_string(), JsonValue::String((*name).to_string()));
+            func.insert("description".to_string(), JsonValue::String((*desc).to_string()));
+            func.insert("parameters".to_string(), JsonValue::Object(params));
+            let mut tool = BTreeMap::new();
+            tool.insert("type".to_string(), JsonValue::String("function".to_string()));
+            tool.insert("function".to_string(), JsonValue::Object(func));
+            JsonValue::Object(tool)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +565,16 @@ mod tests {
             .expect("should fail over");
         assert_eq!(resp.content, "Fallback succeeded");
         assert_eq!(resp.provider_used, "mock-offline");
+    }
+
+    #[test]
+    fn openai_tool_schema_matches_runtime_tool_names() {
+        let names: Vec<String> = default_openai_tools_schema()
+            .into_iter()
+            .filter_map(|t| t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).map(|s| s.to_string()))
+            .collect();
+        for expected in ["shell_exec", "file_read", "file_write", "web_search", "browser_open", "browser_extract", "memory_write", "memory_read"] {
+            assert!(names.contains(&expected.to_string()), "missing tool schema: {}", expected);
+        }
     }
 }
