@@ -1,10 +1,10 @@
 [package]
 name = "host-agent"
-version = "4.0.0"
+version = "1.0.0"
 edition = "2021"
 authors = ["ViBAAN (xvibaan) <host@vibaan.local>"]
 license-file = "LICENSE"
-description = "HostAgent v4.0 (Ultra Edition) — Pure Rust zero-dependency autonomous AI agent by HOST with xvibaan/hostnavik + Playwright browsers, 120+ community plugins, third-party marketplace, native multi-platform bots, Desktop UI, Voice/Vision, and RL/DPO batch engine."
+description = "HostAgent — Clean-room, zero-dependency, fail-closed autonomous personal AI agent in pure Rust by HOST."
 readme = "README.md"
 
 [[bin]]

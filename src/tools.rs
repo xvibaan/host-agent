@@ -1,15 +1,9 @@
-//! Extensible Tool Runtime with:
-//! - Fail-closed `SecurityGate` (`ValidatedCommand`, zero parser differential)
-//! - Automatic SHA-256 `SnapshotGuard` before every `file_write`
-//! - `BrowserEngine` wired to `xvibaan/hostcode` (+ `HostNavik` fallback + SSRF guard)
-//! - Tamper-evident hash-chained `EvidenceLedger` audit logging on every action
+//! Extensible Tool Runtime with fail-closed security gating, workspace path confinement,
+//! memory tools, and self-improving skill tools.
 
-use crate::browser::BrowserEngine;
-use crate::ledger::EvidenceLedger;
 use crate::memory::MemoryStore;
 use crate::security::{redact_secrets, Decision, SecurityGate};
 use crate::skills::SkillRegistry;
-use crate::snapshot::SnapshotGuard;
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
@@ -25,22 +19,16 @@ pub struct ToolResult {
 
 pub struct ToolRuntime<'a> {
     pub security: &'a SecurityGate,
-    pub browser: &'a BrowserEngine,
-    pub snapshots: &'a SnapshotGuard,
-    pub ledger: &'a mut EvidenceLedger,
     pub memory: &'a mut MemoryStore,
     pub skills: &'a mut SkillRegistry,
 }
 
 impl<'a> ToolRuntime<'a> {
     pub fn execute(&mut self, name: &str, args: &BTreeMap<String, String>) -> ToolResult {
-        let res = match name {
+        match name {
             "shell_exec" => self.run_shell(args),
             "file_read" => self.run_file_read(args),
             "file_write" => self.run_file_write(args),
-            "browser_open" => self.run_browser("open", args),
-            "browser_extract" => self.run_browser("extract", args),
-            "browser_verify" => self.run_browser("verify", args),
             "memory_write" => self.run_memory_write(args),
             "memory_read" => self.run_memory_read(args),
             "skill_list" => self.run_skill_list(),
@@ -50,14 +38,7 @@ impl<'a> ToolRuntime<'a> {
                 ok: false,
                 output: format!("unknown tool '{}'", other),
             },
-        };
-
-        let _ = self.ledger.append(
-            "tool",
-            name,
-            &format!("ok={} {}", res.ok, &res.output[..res.output.len().min(120)]),
-        );
-        res
+        }
     }
 
     fn run_shell(&self, args: &BTreeMap<String, String>) -> ToolResult {
@@ -109,29 +90,6 @@ impl<'a> ToolRuntime<'a> {
                 tool_name: "shell_exec".to_string(),
                 ok: false,
                 output: format!("exec error: {}", e),
-            },
-        }
-    }
-
-    fn run_browser(&self, action: &str, args: &BTreeMap<String, String>) -> ToolResult {
-        let tool_name = format!("browser_{}", action);
-        let Some(url) = args.get("url") else {
-            return ToolResult {
-                tool_name,
-                ok: false,
-                output: "missing required argument 'url'".to_string(),
-            };
-        };
-        match self.browser.browse(action, url) {
-            Ok(body) => ToolResult {
-                tool_name,
-                ok: true,
-                output: body,
-            },
-            Err(e) => ToolResult {
-                tool_name,
-                ok: false,
-                output: e,
             },
         }
     }
@@ -192,29 +150,11 @@ impl<'a> ToolRuntime<'a> {
                 }
             }
         };
-
-        // Fail-closed snapshot before any write so rollback is always guaranteed.
-        let snap = match self.snapshots.capture(&path) {
-            Ok(s) => s,
-            Err(e) => {
-                return ToolResult {
-                    tool_name: "file_write".to_string(),
-                    ok: false,
-                    output: format!("BLOCKED (snapshot guard failed): {}", e),
-                }
-            }
-        };
-
         match crate::config::atomic_write(&path, content.as_bytes()) {
             Ok(()) => ToolResult {
                 tool_name: "file_write".to_string(),
                 ok: true,
-                output: format!(
-                    "wrote {} bytes to {} (snapshot={})",
-                    content.len(),
-                    path.display(),
-                    snap.id
-                ),
+                output: format!("wrote {} bytes to {}", content.len(), path.display()),
             },
             Err(e) => ToolResult {
                 tool_name: "file_write".to_string(),

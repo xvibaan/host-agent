@@ -1,6 +1,5 @@
-//! Configuration management for HostAgent v2.0 (`~/.hostagent/config.toml`).
-//! Zero telemetry by default, multi-provider failover (cloud HTTPS -> local Ollama),
-//! and `xvibaan/hostcode` browser integration.
+//! Configuration management for HostAgent (`~/.hostagent/config.toml`).
+//! Zero telemetry by default, local-first (Ollama / OpenAI-compatible endpoint).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,14 +14,10 @@ pub struct AgentConfig {
     pub provider_base_url: String,
     pub model: String,
     pub api_key: String,
-    pub fallback_base_url: String,
-    pub fallback_model: String,
     pub max_turns: usize,
-    pub max_context_chars: usize,
     pub telemetry_enabled: bool,
     pub allow_network_commands: bool,
     pub gateway_bind: String,
-    pub gateway_auth_token: String,
 }
 
 impl AgentConfig {
@@ -34,14 +29,10 @@ impl AgentConfig {
             provider_base_url: "http://127.0.0.1:11434/v1".to_string(),
             model: "phi3:mini".to_string(),
             api_key: String::new(),
-            fallback_base_url: "http://127.0.0.1:11434/v1".to_string(),
-            fallback_model: "phi3:mini".to_string(),
-            max_turns: 16,
-            max_context_chars: 48_000,
+            max_turns: 12,
             telemetry_enabled: false,
             allow_network_commands: false,
             gateway_bind: "127.0.0.1:8787".to_string(),
-            gateway_auth_token: String::new(),
         }
     }
 
@@ -81,9 +72,6 @@ impl AgentConfig {
         if let Ok(v) = std::env::var("HOSTAGENT_API_KEY") {
             self.api_key = v;
         }
-        if let Ok(v) = std::env::var("HOSTAGENT_GATEWAY_TOKEN") {
-            self.gateway_auth_token = v;
-        }
     }
 
     pub fn load_from_file(path: &Path, mut base: Self) -> Result<Self, String> {
@@ -101,12 +89,6 @@ impl AgentConfig {
         if let Some(v) = map.get("api_key") {
             base.api_key = v.clone();
         }
-        if let Some(v) = map.get("fallback_base_url") {
-            base.fallback_base_url = v.clone();
-        }
-        if let Some(v) = map.get("fallback_model") {
-            base.fallback_model = v.clone();
-        }
         if let Some(v) = map.get("max_turns") {
             if let Ok(n) = v.parse::<usize>() {
                 base.max_turns = n.clamp(1, 64);
@@ -118,9 +100,7 @@ impl AgentConfig {
         if let Some(v) = map.get("gateway_bind") {
             base.gateway_bind = v.clone();
         }
-        if let Some(v) = map.get("gateway_auth_token") {
-            base.gateway_auth_token = v.clone();
-        }
+        // Zero-telemetry invariant: never silently enable telemetry.
         base.telemetry_enabled = false;
         Ok(base)
     }
@@ -130,28 +110,22 @@ impl AgentConfig {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let body = format!(
-            "# HostAgent v2.0 Configuration (by HOST / ViBAAN)\n\
+            "# HostAgent Configuration (by HOST)\n\
              agent_name = \"{}\"\n\
              provider_base_url = \"{}\"\n\
              model = \"{}\"\n\
              api_key = \"{}\"\n\
-             fallback_base_url = \"{}\"\n\
-             fallback_model = \"{}\"\n\
              max_turns = {}\n\
              telemetry_enabled = false\n\
              allow_network_commands = {}\n\
-             gateway_bind = \"{}\"\n\
-             gateway_auth_token = \"{}\"\n",
+             gateway_bind = \"{}\"\n",
             escape_toml(&self.agent_name),
             escape_toml(&self.provider_base_url),
             escape_toml(&self.model),
             escape_toml(&self.api_key),
-            escape_toml(&self.fallback_base_url),
-            escape_toml(&self.fallback_model),
             self.max_turns,
             self.allow_network_commands,
             escape_toml(&self.gateway_bind),
-            escape_toml(&self.gateway_auth_token),
         );
         atomic_write(path, body.as_bytes())
     }
@@ -170,22 +144,6 @@ impl AgentConfig {
 
     pub fn trajectories_dir(&self) -> PathBuf {
         self.home_dir.join("trajectories")
-    }
-
-    pub fn ledger_path(&self) -> PathBuf {
-        self.home_dir.join("ledger").join("evidence.jsonl")
-    }
-
-    pub fn snapshots_dir(&self) -> PathBuf {
-        self.home_dir.join("snapshots")
-    }
-
-    pub fn plugins_dir(&self) -> PathBuf {
-        self.home_dir.join("plugins")
-    }
-
-    pub fn sessions_dir(&self) -> PathBuf {
-        self.home_dir.join("sessions")
     }
 }
 
@@ -242,7 +200,7 @@ mod tests {
 
     #[test]
     fn config_round_trip() {
-        let dir = std::env::temp_dir().join("hostagent_cfg_v2_test");
+        let dir = std::env::temp_dir().join("hostagent_cfg_test");
         let _ = fs::remove_dir_all(&dir);
         let cfg = AgentConfig::default_for_home(dir.clone(), dir.clone());
         let file = dir.join("config.toml");

@@ -1,5 +1,8 @@
-//! Multi-Platform Gateway with persistent cross-platform session continuity, optional Bearer
-//! token authentication, 100,000-byte message cap, and local HTTP/JSON webhook listener.
+//! Multi-Platform Gateway with unified cross-platform session continuity and a built-in
+//! local HTTP/JSON webhook server (`std::net::TcpListener`, zero external crates).
+//!
+//! Bridges CLI, Telegram, Discord, Slack, and WhatsApp (e.g., Evolution API / Baileys webhook)
+//! into a single HostAgent runtime with a 100,000-byte message cap.
 
 use crate::agent::AgentEngine;
 use crate::config::AgentConfig;
@@ -60,6 +63,7 @@ pub struct OutboundMessage {
     pub text: String,
 }
 
+/// Processes a single inbound message from any platform through HostAgent.
 pub fn handle_inbound(
     config: &AgentConfig,
     provider: &dyn LlmProvider,
@@ -72,7 +76,7 @@ pub fn handle_inbound(
         ));
     }
     let mut engine = AgentEngine::new(config, provider)?;
-    let run = engine.run_session_turn(&inbound.session_id, &inbound.text)?;
+    let run = engine.run_turn(&inbound.text)?;
     let _ = engine.export_trajectory_sharegpt(&inbound.session_id, &run.messages);
     Ok(OutboundMessage {
         platform: inbound.platform.clone(),
@@ -81,6 +85,9 @@ pub fn handle_inbound(
     })
 }
 
+/// Runs a local HTTP/1.1 JSON webhook bridge on `bind_addr` (e.g., `127.0.0.1:8787`).
+/// Accepts `POST /message` with JSON: `{"platform":"whatsapp","session_id":"u1","sender":"user","text":"hi"}`
+/// and `GET /health`.
 pub fn serve_webhook_gateway(
     bind_addr: &str,
     config: &AgentConfig,
@@ -88,7 +95,7 @@ pub fn serve_webhook_gateway(
 ) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("failed to bind gateway on {}: {}", bind_addr, e))?;
-    println!("HostAgent v2.0 Gateway listening on http://{}", bind_addr);
+    println!("HostAgent Gateway listening on http://{}", bind_addr);
     for stream in listener.incoming() {
         if let Ok(conn) = stream {
             let _ = handle_http_connection(conn, config, provider);
@@ -108,23 +115,12 @@ fn handle_http_connection(
     let first_line = req.lines().next().unwrap_or("");
 
     if first_line.starts_with("GET /health") {
-        let body = r#"{"status":"ok","agent":"HostAgent","version":"2.0.0"}"#;
+        let body = r#"{"status":"ok","agent":"HostAgent"}"#;
         return write_http_json(&mut stream, 200, body);
     }
 
     if !first_line.starts_with("POST /message") {
         return write_http_json(&mut stream, 404, r#"{"error":"not_found"}"#);
-    }
-
-    // Fail-closed bearer auth when `gateway_auth_token` is configured.
-    if !config.gateway_auth_token.is_empty() {
-        let expected = format!("authorization: bearer {}", config.gateway_auth_token.to_ascii_lowercase());
-        let authorized = req
-            .lines()
-            .any(|l| l.trim().to_ascii_lowercase() == expected);
-        if !authorized {
-            return write_http_json(&mut stream, 401, r#"{"error":"unauthorized"}"#);
-        }
     }
 
     let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
@@ -183,7 +179,6 @@ fn write_http_json(stream: &mut TcpStream, status: u16, body: &str) -> Result<()
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
-        401 => "Unauthorized",
         404 => "Not Found",
         _ => "Error",
     };
@@ -204,21 +199,21 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn gateway_persists_cross_platform_session_and_enforces_limit() {
-        let dir = std::env::temp_dir().join("hostagent_gw_v2_test");
+    fn gateway_handles_cross_platform_message_and_enforces_limit() {
+        let dir = std::env::temp_dir().join("hostagent_gw_test");
         let _ = fs::remove_dir_all(&dir);
         let cfg = AgentConfig::default_for_home(dir.clone(), dir.clone());
-        let provider = MockProvider::new(vec!["Pong from HostAgent v2".to_string()]);
+        let provider = MockProvider::new(vec!["Pong from HostAgent".to_string()]);
 
         let msg = InboundMessage {
             platform: Platform::WhatsApp,
-            session_id: "shared-1".to_string(),
+            session_id: "wa-1".to_string(),
             sender: "user".to_string(),
             text: "ping".to_string(),
         };
         let out = handle_inbound(&cfg, &provider, &msg).expect("inbound");
         assert_eq!(out.platform, Platform::WhatsApp);
-        assert_eq!(out.text, "Pong from HostAgent v2");
+        assert_eq!(out.text, "Pong from HostAgent");
 
         let huge = InboundMessage {
             platform: Platform::Telegram,
