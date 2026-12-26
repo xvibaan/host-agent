@@ -66,7 +66,7 @@ pub fn ocr_pdf_tools_status() -> Vec<(&'static str, bool)> {
 fn cap_and_redact(bytes: &[u8]) -> String {
     let mut text = String::from_utf8_lossy(bytes).to_string();
     if text.len() > MAX_DOC_TEXT_BYTES {
-        text.truncate(MAX_DOC_TEXT_BYTES);
+        truncate_utf8_bytes(&mut text, MAX_DOC_TEXT_BYTES);
         text.push_str("\n...[truncated]");
     }
     redact_secrets(&text)
@@ -97,5 +97,15 @@ mod tests {
         let gate = SecurityGate::new(PathBuf::from("/tmp/hostagent_ocr_ws"));
         assert!(ocr_image(&gate, "../../etc/passwd", "eng").is_err());
         assert!(extract_pdf_text(&gate, "../../etc/shadow").is_err());
+    }
+}
+
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut idx = max_bytes;
+        while idx > 0 && !s.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        s.truncate(idx);
     }
 }

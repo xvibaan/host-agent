@@ -43,6 +43,7 @@ pub struct ValidatedCommand {
 pub struct SecurityGate {
     workspace_root: PathBuf,
     allow_network_commands: bool,
+    auto_approve_commands: Vec<String>,
 }
 
 impl SecurityGate {
@@ -50,11 +51,21 @@ impl SecurityGate {
         Self {
             workspace_root,
             allow_network_commands: false,
+            auto_approve_commands: Vec::new(),
         }
     }
 
     pub fn with_network_allowed(mut self, allow: bool) -> Self {
         self.allow_network_commands = allow;
+        self
+    }
+
+    pub fn with_auto_approve_commands(mut self, cmds: Vec<String>) -> Self {
+        self.auto_approve_commands = cmds
+            .into_iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
         self
     }
 
@@ -227,6 +238,13 @@ impl SecurityGate {
                     )));
                 }
             }
+            return Ok(ValidatedCommand {
+                program: tokens[0].clone(),
+                args: tokens[1..].to_vec(),
+            });
+        }
+
+        if self.auto_approve_commands.iter().any(|c| c == &bin) {
             return Ok(ValidatedCommand {
                 program: tokens[0].clone(),
                 args: tokens[1..].to_vec(),

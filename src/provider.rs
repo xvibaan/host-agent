@@ -1,16 +1,17 @@
-//! LLM Provider abstraction with:
-//! 1. Zero-dependency **HTTPS** OpenAI-compatible client via fail-closed system `curl` subprocess
-//!    (supports 200+ models: OpenRouter, Groq, Gemini OpenAI-compat, Nous Portal, OpenAI, custom HTTPS).
-//! 2. Direct `std::net::TcpStream` HTTP/1.1 client for local Ollama / vLLM / LM Studio.
-//! 3. `FailoverRouter` automatic circuit-breaker & fallback chain (cloud -> local Ollama).
-//! 4. Wall-clock `CooldownTracker` (survives system suspend) + deterministic offline `MockProvider`.
+//! LLM Provider abstraction (Hardened v7.1):
+//! - Configurable `timeout_secs` (default 300s for local 35B MoE CPU prompt processing)
+//! - Zero `ps aux` secret leaks: HTTPS `curl` receives URL/headers via stdin (`-K -`) and body via
+//!   `0600` temp file (`--data-binary @<tmp>`).
+//! - Native OpenAI `choices[0].message.tool_calls` parsing (Qwen3.6 `--jinja` compatible) PLUS
+//!   inline `<tool_call>` fallback.
 
 use crate::json::{parse_json, JsonValue};
 use crate::security::redact_secrets;
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -57,7 +58,6 @@ pub trait LlmProvider: Send + Sync {
     fn complete(&self, messages: &[ChatMessage]) -> Result<ProviderResponse, String>;
 }
 
-/// Wall-clock cooldown tracker (survives system suspend unlike pure monotonic timers).
 #[derive(Debug, Clone, Default)]
 pub struct CooldownTracker {
     until_unix_secs: u64,
@@ -77,9 +77,6 @@ impl CooldownTracker {
     }
 }
 
-/// Zero-dependency OpenAI-compatible provider supporting both:
-/// - `https://...` (OpenRouter, Groq, Gemini, OpenAI, Nous Portal) via direct `curl` argv (TLS enforced)
-/// - `http://...` (local Ollama, vLLM, LM Studio) via native `std::net::TcpStream`
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatProvider {
     pub label: String,
@@ -91,7 +88,8 @@ pub struct OpenAiCompatProvider {
 
 impl OpenAiCompatProvider {
     pub fn new(base_url: String, model: String, api_key: String) -> Self {
-        let label = if base_url.starts_with("https://") {
+        let is_https = base_url.starts_with("https://");
+        let label = if is_https {
             format!("openai-https({})", model)
         } else {
             format!("openai-local-http({})", model)
@@ -101,8 +99,14 @@ impl OpenAiCompatProvider {
             base_url,
             model,
             api_key,
-            timeout_secs: 30,
+            // 300s default for local CPU/MoE prompt processing, 60s for cloud HTTPS
+            timeout_secs: if is_https { 60 } else { 300 },
         }
+    }
+
+    pub fn with_timeout(mut self, secs: u64) -> Self {
+        self.timeout_secs = secs.max(5);
+        self
     }
 
     fn build_request_body(&self, messages: &[ChatMessage]) -> String {
@@ -110,10 +114,12 @@ impl OpenAiCompatProvider {
             .iter()
             .map(|m| {
                 let mut obj = BTreeMap::new();
-                obj.insert(
-                    "role".to_string(),
-                    JsonValue::String(m.role.as_str().to_string()),
-                );
+                // Map Role::Tool to OpenAI-compatible user/tool content safely without missing tool_call_id errors
+                let role_str = match m.role {
+                    Role::Tool => "user",
+                    _ => m.role.as_str(),
+                };
+                obj.insert("role".to_string(), JsonValue::String(role_str.to_string()));
                 obj.insert("content".to_string(), JsonValue::String(m.content.clone()));
                 JsonValue::Object(obj)
             })
@@ -126,29 +132,54 @@ impl OpenAiCompatProvider {
         JsonValue::Object(payload).to_compact_string()
     }
 
+    /// Sends HTTPS request via `curl -K -` (headers/URL over stdin) + `0600` temp body file so
+    /// API keys and conversation contents NEVER appear in `ps aux`.
     fn complete_https_curl(&self, body: &str) -> Result<ProviderResponse, String> {
         let endpoint = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-fsS",
-            "--proto",
-            "=https",
-            "--max-time",
-            &self.timeout_secs.to_string(),
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-        ]);
-        if !self.api_key.is_empty() {
-            cmd.arg("-H")
-                .arg(format!("Authorization: Bearer {}", self.api_key));
-        }
-        cmd.arg("-d").arg(body).arg(&endpoint);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let body_path = std::env::temp_dir().join(format!("hostagent_llm_{}_{}.json", std::process::id(), ts));
+        write_private_file(&body_path, body.as_bytes())?;
 
-        let out = cmd
-            .output()
-            .map_err(|e| format!("HTTPS curl transport failed: {}", e))?;
+        let mut cfg = String::new();
+        cfg.push_str(&format!("url = \"{}\"\n", escape_curl_cfg(&endpoint)));
+        cfg.push_str("request = \"POST\"\n");
+        cfg.push_str("proto = \"=https\"\n");
+        cfg.push_str(&format!("max-time = {}\n", self.timeout_secs));
+        cfg.push_str("header = \"Content-Type: application/json\"\n");
+        if !self.api_key.is_empty() {
+            cfg.push_str(&format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                escape_curl_cfg(&self.api_key)
+            ));
+        }
+        cfg.push_str(&format!(
+            "data-binary = \"@{}\"\n",
+            escape_curl_cfg(&body_path.to_string_lossy())
+        ));
+
+        let mut child = Command::new("curl")
+            .args(["-fsS", "-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                let _ = fs::remove_file(&body_path);
+                format!("HTTPS curl transport failed: {}", e)
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| {
+            let _ = fs::remove_file(&body_path);
+            format!("HTTPS curl wait failed: {}", e)
+        })?;
+        let _ = fs::remove_file(&body_path);
+
         if !out.status.success() {
             let err = redact_secrets(&String::from_utf8_lossy(&out.stderr));
             return Err(format!("HTTPS provider error: {}", err));
@@ -209,7 +240,6 @@ impl LlmProvider for OpenAiCompatProvider {
     }
 }
 
-/// Multi-provider automatic failover router with per-provider circuit-breaker cooldowns.
 pub struct FailoverRouter {
     providers: Vec<Box<dyn LlmProvider>>,
     cooldowns: Mutex<Vec<CooldownTracker>>,
@@ -261,7 +291,6 @@ impl LlmProvider for FailoverRouter {
     }
 }
 
-/// Deterministic offline provider for zero-network tests and local CLI smoke runs.
 #[derive(Debug, Clone)]
 pub struct MockProvider {
     pub scripted_replies: Vec<String>,
@@ -295,7 +324,7 @@ impl LlmProvider for MockProvider {
                 .find(|m| m.role == Role::User)
                 .map(|m| m.content.as_str())
                 .unwrap_or("ready");
-            format!("[HostAgent v2.0 offline] Acknowledged: {}", last_user)
+            format!("[HostAgent v7.1 offline] Acknowledged: {}", last_user)
         };
         let tool_calls = extract_inline_tool_calls(&content);
         Ok(ProviderResponse {
@@ -306,7 +335,6 @@ impl LlmProvider for MockProvider {
     }
 }
 
-/// Failing provider stub for testing `FailoverRouter` circuit breaker.
 pub struct FailingProvider;
 
 impl LlmProvider for FailingProvider {
@@ -318,20 +346,61 @@ impl LlmProvider for FailingProvider {
     }
 }
 
-fn parse_openai_response(resp_body: &str, provider_label: &str) -> Result<ProviderResponse, String> {
+/// Parses BOTH native OpenAI `choices[0].message.tool_calls` (including Qwen3.6 `--jinja`)
+/// AND inline `<tool_call>{...}</tool_call>` blocks inside `message.content`.
+pub fn parse_openai_response(resp_body: &str, provider_label: &str) -> Result<ProviderResponse, String> {
     let parsed = parse_json(resp_body)
         .map_err(|e| format!("provider JSON parse error: {}", e))?;
-    let content = parsed
+    let msg = parsed
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
-        .and_then(|first| first.get("message"))
-        .and_then(|msg| msg.get("content"))
+        .and_then(|first| first.get("message"));
+
+    let content = msg
+        .and_then(|m| m.get("content"))
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string();
 
-    let tool_calls = extract_inline_tool_calls(&content);
+    let mut tool_calls = Vec::new();
+
+    // 1. Native OpenAI `message.tool_calls` array
+    if let Some(native_calls) = msg.and_then(|m| m.get("tool_calls")).and_then(|t| t.as_array()) {
+        for tc in native_calls {
+            let func = tc.get("function").unwrap_or(tc);
+            let Some(name) = func.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let mut args = BTreeMap::new();
+            if let Some(raw_args) = func.get("arguments") {
+                let parsed_args = match raw_args {
+                    JsonValue::String(s) => parse_json(s).ok(),
+                    JsonValue::Object(_) => Some(raw_args.clone()),
+                    _ => None,
+                };
+                if let Some(JsonValue::Object(obj)) = parsed_args {
+                    for (k, v) in obj {
+                        let s = match v {
+                            JsonValue::String(st) => st,
+                            other => other.to_compact_string(),
+                        };
+                        args.insert(k, s);
+                    }
+                }
+            }
+            tool_calls.push(ParsedToolCall {
+                name: name.to_string(),
+                args,
+            });
+        }
+    }
+
+    // 2. Fallback / supplement: inline `<tool_call>` blocks in `content`
+    if tool_calls.is_empty() {
+        tool_calls = extract_inline_tool_calls(&content);
+    }
+
     Ok(ProviderResponse {
         content,
         tool_calls,
@@ -381,6 +450,29 @@ fn parse_http_url(url: &str) -> Result<(String, String), String> {
     }
 }
 
+fn escape_curl_cfg(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("failed to create private temp file: {}", e))?;
+    f.write_all(data)
+        .map_err(|e| format!("failed to write private temp file: {}", e))
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    fs::write(path, data).map_err(|e| format!("failed to write temp file: {}", e))
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -398,6 +490,23 @@ mod tests {
         let calls = extract_inline_tool_calls(text);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "memory_read");
+    }
+
+    #[test]
+    fn parses_native_openai_tool_calls_and_respects_timeout() {
+        let raw = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"shell_exec","arguments":"{\"command\":\"git status\"}"}}]}}]}"#;
+        let resp = parse_openai_response(raw, "qwen3.6-local").unwrap();
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "shell_exec");
+        assert_eq!(
+            resp.tool_calls[0].args.get("command").map(|s| s.as_str()),
+            Some("git status")
+        );
+
+        let local = OpenAiCompatProvider::new("http://127.0.0.1:8080/v1".into(), "qwen3.6-35b".into(), "".into());
+        assert_eq!(local.timeout_secs, 300);
+        let custom = local.with_timeout(600);
+        assert_eq!(custom.timeout_secs, 600);
     }
 
     #[test]

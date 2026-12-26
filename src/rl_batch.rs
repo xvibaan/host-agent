@@ -156,7 +156,7 @@ pub fn compress_trajectory(messages: &[ChatMessage], max_chars: usize) -> Vec<Ch
         } else {
             let mut short = m.content.clone();
             if short.len() > 256 {
-                short.truncate(256);
+                truncate_utf8_bytes(&mut short, 256);
                 short.push_str("...[compressed]");
             }
             out.push(ChatMessage {
@@ -259,5 +259,15 @@ mod tests {
         assert!(dpo_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut idx = max_bytes;
+        while idx > 0 && !s.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        s.truncate(idx);
     }
 }

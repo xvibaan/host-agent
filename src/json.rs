@@ -9,6 +9,7 @@ pub const MAX_JSON_DEPTH: usize = 64;
 pub enum JsonValue {
     Null,
     Bool(bool),
+    Int(i64),
     Number(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -37,8 +38,17 @@ impl JsonValue {
         }
     }
 
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            JsonValue::Int(i) => Some(*i),
+            JsonValue::Number(n) if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) => Some(*n as i64),
+            _ => None,
+        }
+    }
+
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            JsonValue::Int(i) => Some(*i as f64),
             JsonValue::Number(n) => Some(*n),
             _ => None,
         }
@@ -46,6 +56,7 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
+            JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
             JsonValue::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
             _ => None,
         }
@@ -86,6 +97,7 @@ impl JsonValue {
         match self {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JsonValue::Int(i) => out.push_str(&i.to_string()),
             JsonValue::Number(n) => {
                 if !n.is_finite() {
                     out.push_str("null");
@@ -324,6 +336,11 @@ impl<'a> Parser<'a> {
         }
         let slice = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.err("invalid UTF-8 in number"))?;
+        if !slice.contains('.') && !slice.contains('e') && !slice.contains('E') {
+            if let Ok(i) = slice.parse::<i64>() {
+                return Ok(JsonValue::Int(i));
+            }
+        }
         let num = slice
             .parse::<f64>()
             .map_err(|_| self.err("failed to parse number"))?;
@@ -399,6 +416,14 @@ mod tests {
         assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
         let re = parse_json(&parsed.to_compact_string()).expect("reparse");
         assert_eq!(parsed, re);
+    }
+
+    #[test]
+    fn preserves_64bit_integer_precision_for_snowflakes() {
+        let v = parse_json(r#"{"snowflake":1234567890123456789,"neg":-9007199254740993}"#).unwrap();
+        assert_eq!(v.get("snowflake").and_then(|x| x.as_i64()), Some(1234567890123456789));
+        assert_eq!(v.get("neg").and_then(|x| x.as_i64()), Some(-9007199254740993));
+        assert!(v.to_compact_string().contains("1234567890123456789"));
     }
 
     #[test]

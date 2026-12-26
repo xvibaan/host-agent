@@ -1,14 +1,17 @@
-//! Generic Model Context Protocol (MCP) Client Manager (P1).
+//! Generic Model Context Protocol (MCP) Client Manager (P1 — Hardened v7.1).
 //!
-//! Manages up to `MAX_MCP_SERVERS` (6) configured MCP servers (GitHub, Fetch, Filesystem,
-//! SQLite, HostNavik, Custom) over both Stdio and HTTP JSON-RPC 2.0 transports.
+//! Fixes:
+//! - Proper JSON-RPC 2.0 `initialize` + `notifications/initialized` handshake before `tools/call`
+//! - Line-based `BufReader::read_line` over stdio (never hangs via `wait_with_output()` on long-running MCP servers)
+//! - Preserves typed JSON arguments (`BTreeMap<String, JsonValue>`) instead of forcing strings
+//! - Correct `hostnavik` preset (`hostnavik mcp` over Stdio)
 
 use crate::config::atomic_write;
 use crate::json::{parse_json, JsonValue};
 use crate::security::redact_secrets;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -70,36 +73,36 @@ impl McpRegistry {
         self.servers.get(name)
     }
 
-    /// Calls an MCP tool (`tools/call`) on a registered server via Stdio or HTTP JSON-RPC 2.0.
+    /// Calls an MCP tool (`tools/call`) with typed JSON arguments (`JsonValue`), performing
+    /// `initialize` + `notifications/initialized` handshake and line-based reads over Stdio
+    /// so long-running MCP servers never hang.
     pub fn call_tool(
         &self,
         server_name: &str,
         tool_name: &str,
-        arguments: BTreeMap<String, String>,
+        arguments: BTreeMap<String, JsonValue>,
     ) -> Result<String, String> {
         let spec = self
             .servers
             .get(server_name)
             .ok_or_else(|| format!("MCP server '{}' not registered", server_name))?;
-        let rpc_body = build_mcp_call_json(tool_name, &arguments);
+        let rpc_body = build_mcp_call_json(2, tool_name, &arguments);
 
         match &spec.transport {
             McpTransport::Http { url } => {
-                let out = Command::new("curl")
-                    .args([
-                        "-fsS",
-                        "--max-time",
-                        "20",
-                        "-X",
-                        "POST",
-                        "-H",
-                        "Content-Type: application/json",
-                        "-d",
-                        &rpc_body,
-                        url,
-                    ])
-                    .output()
-                    .map_err(|e| format!("MCP HTTP curl failed: {}", e))?;
+                let mut child = Command::new("curl")
+                    .args(["-fsS", "--max-time", "30", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-", url])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("MCP HTTP curl spawn failed: {}", e))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(rpc_body.as_bytes());
+                }
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("MCP HTTP curl wait failed: {}", e))?;
                 if !out.status.success() {
                     return Err(format!(
                         "MCP HTTP error: {}",
@@ -113,22 +116,57 @@ impl McpRegistry {
                     .args(args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
+                    .stderr(Stdio::null())
                     .spawn()
                     .map_err(|e| format!("MCP stdio spawn '{}' failed: {}", command, e))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(format!("{}\n", rpc_body).as_bytes());
+
+                let mut stdin = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| "MCP stdio failed to capture stdin".to_string())?;
+                let stdout = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| "MCP stdio failed to capture stdout".to_string())?;
+                let mut reader = BufReader::new(stdout);
+
+                // Step 1: MCP JSON-RPC `initialize` handshake
+                let init_req = build_mcp_initialize_json(1);
+                writeln!(stdin, "{}", init_req).map_err(|e| format!("MCP init write failed: {}", e))?;
+                let _ = stdin.flush();
+
+                let mut init_resp = String::new();
+                let n1 = reader
+                    .read_line(&mut init_resp)
+                    .map_err(|e| format!("MCP init read failed: {}", e))?;
+                if n1 == 0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("MCP stdio server closed before responding to initialize".to_string());
                 }
-                let out = child
-                    .wait_with_output()
-                    .map_err(|e| format!("MCP stdio wait failed: {}", e))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "MCP stdio error: {}",
-                        redact_secrets(&String::from_utf8_lossy(&out.stderr))
-                    ));
+
+                // Step 2: `notifications/initialized`
+                let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#;
+                writeln!(stdin, "{}", notif).map_err(|e| format!("MCP initialized notif failed: {}", e))?;
+
+                // Step 3: `tools/call`
+                writeln!(stdin, "{}", rpc_body).map_err(|e| format!("MCP tools/call write failed: {}", e))?;
+                let _ = stdin.flush();
+
+                // Read single JSON-RPC response line (never wait for long-running server to exit)
+                let mut call_resp = String::new();
+                let n2 = reader
+                    .read_line(&mut call_resp)
+                    .map_err(|e| format!("MCP tools/call read failed: {}", e))?;
+
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+
+                if n2 == 0 {
+                    return Err("MCP stdio server closed before returning tools/call response".to_string());
                 }
-                Ok(redact_secrets(&String::from_utf8_lossy(&out.stdout)))
+                Ok(redact_secrets(call_resp.trim()))
             }
         }
     }
@@ -143,18 +181,34 @@ impl McpRegistry {
     }
 }
 
-pub fn build_mcp_call_json(tool_name: &str, arguments: &BTreeMap<String, String>) -> String {
-    let mut arg_map = BTreeMap::new();
-    for (k, v) in arguments {
-        arg_map.insert(k.clone(), JsonValue::String(v.clone()));
-    }
+pub fn build_mcp_initialize_json(id: i64) -> String {
+    let mut client = BTreeMap::new();
+    client.insert("name".to_string(), JsonValue::String("hostagent".to_string()));
+    client.insert("version".to_string(), JsonValue::String("7.1.0".to_string()));
+    let mut params = BTreeMap::new();
+    params.insert("protocolVersion".to_string(), JsonValue::String("2025-03-26".to_string()));
+    params.insert("capabilities".to_string(), JsonValue::Object(BTreeMap::new()));
+    params.insert("clientInfo".to_string(), JsonValue::Object(client));
+    let mut rpc = BTreeMap::new();
+    rpc.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
+    rpc.insert("id".to_string(), JsonValue::Int(id));
+    rpc.insert("method".to_string(), JsonValue::String("initialize".to_string()));
+    rpc.insert("params".to_string(), JsonValue::Object(params));
+    JsonValue::Object(rpc).to_compact_string()
+}
+
+pub fn build_mcp_call_json(
+    id: i64,
+    tool_name: &str,
+    arguments: &BTreeMap<String, JsonValue>,
+) -> String {
     let mut params = BTreeMap::new();
     params.insert("name".to_string(), JsonValue::String(tool_name.to_string()));
-    params.insert("arguments".to_string(), JsonValue::Object(arg_map));
+    params.insert("arguments".to_string(), JsonValue::Object(arguments.clone()));
 
     let mut rpc = BTreeMap::new();
     rpc.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
-    rpc.insert("id".to_string(), JsonValue::Number(1.0));
+    rpc.insert("id".to_string(), JsonValue::Int(id));
     rpc.insert(
         "method".to_string(),
         JsonValue::String("tools/call".to_string()),
@@ -163,13 +217,14 @@ pub fn build_mcp_call_json(tool_name: &str, arguments: &BTreeMap<String, String>
     JsonValue::Object(rpc).to_compact_string()
 }
 
-/// Default 5 starter MCP presets (GitHub, Fetch, Filesystem, SQLite, HostNavik).
+/// Default 5 starter MCP presets (HostNavik stdio, Filesystem, GitHub, Fetch, SQLite).
 pub fn default_mcp_presets() -> Vec<McpServerSpec> {
     vec![
         McpServerSpec {
             name: "hostnavik".to_string(),
-            transport: McpTransport::Http {
-                url: "http://127.0.0.1:9222/mcp".to_string(),
+            transport: McpTransport::Stdio {
+                command: "hostnavik".to_string(),
+                args: vec!["mcp".to_string()],
             },
         },
         McpServerSpec {
@@ -230,9 +285,9 @@ fn spec_from_json(v: &JsonValue) -> Option<McpServerSpec> {
         "http" => McpTransport::Http {
             url: v.get("url")?.as_str()?.to_string(),
         },
-        "stdio" => McpTransport::Stdio {
-            command: v.get("command")?.as_str()?.to_string(),
-            args: v
+        "stdio" => {
+            let command = v.get("command")?.as_str()?.to_string();
+            let args = v
                 .get("args")
                 .and_then(|a| a.as_array())
                 .map(|arr| {
@@ -240,8 +295,9 @@ fn spec_from_json(v: &JsonValue) -> Option<McpServerSpec> {
                         .filter_map(|x| x.as_str().map(|s| s.to_string()))
                         .collect()
                 })
-                .unwrap_or_default(),
-        },
+                .unwrap_or_default();
+            McpTransport::Stdio { command, args }
+        }
         _ => return None,
     };
     Some(McpServerSpec { name, transport })
@@ -256,27 +312,65 @@ mod tests {
         let path = std::env::temp_dir().join("hostagent_mcp_test.jsonl");
         let _ = fs::remove_file(&path);
         let mut reg = McpRegistry::open(path.clone()).unwrap();
-        for preset in default_mcp_presets() {
-            reg.register(preset).unwrap();
+        let presets = default_mcp_presets();
+        assert_eq!(
+            presets[0].transport,
+            McpTransport::Stdio {
+                command: "hostnavik".to_string(),
+                args: vec!["mcp".to_string()]
+            }
+        );
+        for p in presets {
+            reg.register(p).unwrap();
         }
-        assert_eq!(reg.list().len(), 5);
         reg.register(McpServerSpec {
-            name: "s6".to_string(),
+            name: "custom6".to_string(),
             transport: McpTransport::Http {
                 url: "http://127.0.0.1:9999/mcp".to_string(),
             },
         })
         .unwrap();
-        // 7th server rejected to bound RAM
         assert!(reg
             .register(McpServerSpec {
-                name: "s7".to_string(),
+                name: "overflow7".to_string(),
                 transport: McpTransport::Http {
                     url: "http://127.0.0.1:9998/mcp".to_string(),
                 },
             })
             .is_err());
 
+        let mut args = BTreeMap::new();
+        args.insert("limit".to_string(), JsonValue::Int(10));
+        args.insert("strict".to_string(), JsonValue::Bool(true));
+        let json = build_mcp_call_json(2, "list_items", &args);
+        assert!(json.contains("\"limit\":10"));
+        assert!(json.contains("\"strict\":true"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mcp_stdio_completes_handshake_without_hanging_on_long_running_server() {
+        let path = std::env::temp_dir().join("hostagent_mcp_stdio_test.jsonl");
+        let _ = fs::remove_file(&path);
+        let mut reg = McpRegistry::open(path.clone()).unwrap();
+        // Python one-liner mimicking a real long-running MCP stdio server (never exits on its own)
+        reg.register(McpServerSpec {
+            name: "mock-long-running".to_string(),
+            transport: McpTransport::Stdio {
+                command: "python3".to_string(),
+                args: vec![
+                    "-u".to_string(),
+                    "-c".to_string(),
+                    "import sys,json\nfor line in sys.stdin:\n  m=json.loads(line)\n  if m.get('method')=='initialize':\n    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'ok':True}}),flush=True)\n  elif m.get('method')=='tools/call':\n    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'limit':m['params']['arguments']['limit']}}),flush=True)\n".to_string(),
+                ],
+            },
+        })
+        .unwrap();
+
+        let mut args = BTreeMap::new();
+        args.insert("limit".to_string(), JsonValue::Int(42));
+        let resp = reg.call_tool("mock-long-running", "demo", args).unwrap();
+        assert!(resp.contains("\"limit\": 42") || resp.contains("\"limit\":42"));
         let _ = fs::remove_file(&path);
     }
 }

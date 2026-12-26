@@ -63,7 +63,7 @@ impl<'a> ToolRuntime<'a> {
         let _ = self.ledger.append(
             "tool",
             name,
-            &format!("ok={} {}", res.ok, &res.output[..res.output.len().min(120)]),
+            &format!("ok={} {}", res.ok, res.output.chars().take(120).collect::<String>()),
         );
         res
     }
@@ -104,7 +104,7 @@ impl<'a> ToolRuntime<'a> {
                     combined.push_str(&String::from_utf8_lossy(&out.stderr));
                 }
                 if combined.len() > MAX_TOOL_OUTPUT_BYTES {
-                    combined.truncate(MAX_TOOL_OUTPUT_BYTES);
+                    truncate_utf8_bytes(&mut combined, MAX_TOOL_OUTPUT_BYTES);
                     combined.push_str("\n...[truncated]");
                 }
                 ToolResult {
@@ -237,7 +237,7 @@ impl<'a> ToolRuntime<'a> {
         match fs::read_to_string(&path) {
             Ok(mut text) => {
                 if text.len() > MAX_TOOL_OUTPUT_BYTES {
-                    text.truncate(MAX_TOOL_OUTPUT_BYTES);
+                    truncate_utf8_bytes(&mut text, MAX_TOOL_OUTPUT_BYTES);
                     text.push_str("\n...[truncated]");
                 }
                 ToolResult {
@@ -398,5 +398,30 @@ impl<'a> ToolRuntime<'a> {
                 output: e,
             },
         }
+    }
+}
+
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut idx = max_bytes;
+        while idx > 0 && !s.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        s.truncate(idx);
+    }
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn utf8_truncation_never_panics_on_hindi_or_emoji() {
+        let mut s = "नमस्ते 🚀 ".repeat(50);
+        let preview: String = s.chars().take(120).collect();
+        assert!(!preview.is_empty());
+        truncate_utf8_bytes(&mut s, 120);
+        assert!(s.len() <= 120);
+        assert!(std::str::from_utf8(s.as_bytes()).is_ok());
     }
 }
