@@ -1,18 +1,21 @@
-//! Extensible Tool Runtime with:
-//! - Fail-closed `SecurityGate` (`ValidatedCommand`, zero parser differential)
+//! Extensible Tool Runtime (HostAgent v5.0 Omni Edition):
+//! - Fail-closed `SecurityGate` + OS-level `OsSandbox` (`bwrap` / `firejail`)
 //! - Automatic SHA-256 `SnapshotGuard` before every `file_write`
-//! - `BrowserEngine` wired to `xvibaan/hostcode` (+ `HostNavik` fallback + SSRF guard)
-//! - Tamper-evident hash-chained `EvidenceLedger` audit logging on every action
+//! - Dual `BrowserEngine` (`xvibaan/hostnavik` + Playwright + SSRF guard)
+//! - On-demand OCR (`tesseract`), PDF (`pdftotext`), `ntfy` alerts, and `EvidenceLedger` audit
 
 use crate::browser::BrowserEngine;
+use crate::docs_ocr::{extract_pdf_text, ocr_image};
+use crate::infra::send_ntfy_alert;
 use crate::ledger::EvidenceLedger;
 use crate::memory::MemoryStore;
+use crate::sandbox::OsSandbox;
 use crate::security::{redact_secrets, Decision, SecurityGate};
 use crate::skills::SkillRegistry;
 use crate::snapshot::SnapshotGuard;
 use std::collections::BTreeMap;
 use std::fs;
-use std::process::Command;
+use std::path::Path;
 
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 32_768;
 
@@ -24,7 +27,9 @@ pub struct ToolResult {
 }
 
 pub struct ToolRuntime<'a> {
+    pub workspace_dir: &'a Path,
     pub security: &'a SecurityGate,
+    pub sandbox: &'a OsSandbox,
     pub browser: &'a BrowserEngine,
     pub snapshots: &'a SnapshotGuard,
     pub ledger: &'a mut EvidenceLedger,
@@ -41,6 +46,9 @@ impl<'a> ToolRuntime<'a> {
             "browser_open" => self.run_browser("open", args),
             "browser_extract" => self.run_browser("extract", args),
             "browser_verify" => self.run_browser("verify", args),
+            "ocr_image" => self.run_ocr(args),
+            "pdf_extract" => self.run_pdf(args),
+            "ntfy_alert" => self.run_ntfy(args),
             "memory_write" => self.run_memory_write(args),
             "memory_read" => self.run_memory_read(args),
             "skill_list" => self.run_skill_list(),
@@ -88,7 +96,7 @@ impl<'a> ToolRuntime<'a> {
             Err(Decision::Allow) => unreachable!(),
         };
 
-        match Command::new(&validated.program).args(&validated.args).output() {
+        match self.sandbox.run(&validated, self.workspace_dir) {
             Ok(out) => {
                 let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
                 if !out.stderr.is_empty() {
@@ -108,7 +116,79 @@ impl<'a> ToolRuntime<'a> {
             Err(e) => ToolResult {
                 tool_name: "shell_exec".to_string(),
                 ok: false,
-                output: format!("exec error: {}", e),
+                output: e,
+            },
+        }
+    }
+
+    fn run_ocr(&self, args: &BTreeMap<String, String>) -> ToolResult {
+        let Some(path) = args.get("path") else {
+            return ToolResult {
+                tool_name: "ocr_image".to_string(),
+                ok: false,
+                output: "missing 'path'".to_string(),
+            };
+        };
+        let lang = args.get("lang").map(|s| s.as_str()).unwrap_or("eng");
+        match ocr_image(self.security, path, lang) {
+            Ok(text) => ToolResult {
+                tool_name: "ocr_image".to_string(),
+                ok: true,
+                output: text,
+            },
+            Err(e) => ToolResult {
+                tool_name: "ocr_image".to_string(),
+                ok: false,
+                output: e,
+            },
+        }
+    }
+
+    fn run_pdf(&self, args: &BTreeMap<String, String>) -> ToolResult {
+        let Some(path) = args.get("path") else {
+            return ToolResult {
+                tool_name: "pdf_extract".to_string(),
+                ok: false,
+                output: "missing 'path'".to_string(),
+            };
+        };
+        match extract_pdf_text(self.security, path) {
+            Ok(text) => ToolResult {
+                tool_name: "pdf_extract".to_string(),
+                ok: true,
+                output: text,
+            },
+            Err(e) => ToolResult {
+                tool_name: "pdf_extract".to_string(),
+                ok: false,
+                output: e,
+            },
+        }
+    }
+
+    fn run_ntfy(&self, args: &BTreeMap<String, String>) -> ToolResult {
+        let server = args
+            .get("server")
+            .map(|s| s.as_str())
+            .unwrap_or("https://ntfy.sh");
+        let (Some(topic), Some(message)) = (args.get("topic"), args.get("message")) else {
+            return ToolResult {
+                tool_name: "ntfy_alert".to_string(),
+                ok: false,
+                output: "missing 'topic' or 'message'".to_string(),
+            };
+        };
+        let title = args.get("title").map(|s| s.as_str()).unwrap_or("HostAgent Alert");
+        match send_ntfy_alert(server, topic, title, message, "high") {
+            Ok(msg) => ToolResult {
+                tool_name: "ntfy_alert".to_string(),
+                ok: true,
+                output: msg,
+            },
+            Err(e) => ToolResult {
+                tool_name: "ntfy_alert".to_string(),
+                ok: false,
+                output: e,
             },
         }
     }
@@ -193,7 +273,6 @@ impl<'a> ToolRuntime<'a> {
             }
         };
 
-        // Fail-closed snapshot before any write so rollback is always guaranteed.
         let snap = match self.snapshots.capture(&path) {
             Ok(s) => s,
             Err(e) => {

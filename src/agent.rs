@@ -1,12 +1,4 @@
-//! Core Autonomous Agent Loop (`AgentEngine`) — HostAgent v2.0.0 ("10x Edition").
-//!
-//! Features:
-//! - Deterministic system prompt assembler (never drops system, memory, or active skill sections)
-//! - Context budget packer (trims oldest tool observations cleanly while preserving core context)
-//! - Multi-turn tool-calling ReAct loop with `SecurityGate`, `BrowserEngine` (`xvibaan/hostnavik`),
-//!   `SnapshotGuard`, and hash-chained `EvidenceLedger`
-//! - Cross-platform persistent sessions (`~/.hostagent/sessions/<id>.jsonl`)
-//! - ShareGPT-compatible JSONL trajectory exporter with automatic secret redaction
+//! Core Autonomous Agent Loop (`AgentEngine`) — HostAgent v5.0.0 ("Omni Edition").
 
 use crate::browser::BrowserEngine;
 use crate::config::{atomic_write, AgentConfig};
@@ -14,6 +6,7 @@ use crate::json::{parse_json, JsonValue};
 use crate::ledger::EvidenceLedger;
 use crate::memory::MemoryStore;
 use crate::provider::{ChatMessage, LlmProvider, Role};
+use crate::sandbox::OsSandbox;
 use crate::security::{redact_secrets, SecurityGate};
 use crate::skills::SkillRegistry;
 use crate::snapshot::SnapshotGuard;
@@ -34,6 +27,7 @@ pub struct AgentEngine<'a> {
     pub config: &'a AgentConfig,
     pub provider: &'a dyn LlmProvider,
     pub security: SecurityGate,
+    pub sandbox: OsSandbox,
     pub browser: BrowserEngine,
     pub snapshots: SnapshotGuard,
     pub ledger: EvidenceLedger,
@@ -45,6 +39,7 @@ impl<'a> AgentEngine<'a> {
     pub fn new(config: &'a AgentConfig, provider: &'a dyn LlmProvider) -> Result<Self, String> {
         let security = SecurityGate::new(config.workspace_dir.clone())
             .with_network_allowed(config.allow_network_commands);
+        let sandbox = OsSandbox::discover(config.allow_network_commands, false);
         let browser = BrowserEngine::discover();
         let snapshots = SnapshotGuard::new(config.snapshots_dir())?;
         let ledger = EvidenceLedger::open(config.ledger_path())?;
@@ -54,6 +49,7 @@ impl<'a> AgentEngine<'a> {
             config,
             provider,
             security,
+            sandbox,
             browser,
             snapshots,
             ledger,
@@ -65,12 +61,13 @@ impl<'a> AgentEngine<'a> {
     pub fn build_system_prompt(&self, user_input: &str) -> String {
         let mut sections = Vec::new();
         sections.push(format!(
-            "You are {}, a 10x fail-closed autonomous Rust AI agent built by HOST (ViBAAN).\n\
-             Browser backend: {}.\n\
-             Available tools: shell_exec, file_read, file_write, browser_open, browser_extract, browser_verify, memory_read, memory_write, skill_list, skill_create.\n\
+            "You are {}, a v5.0 Omni fail-closed autonomous Rust AI agent built by HOST (ViBAAN).\n\
+             Browser backend: {} | OS Sandbox: {}.\n\
+             Available tools: shell_exec, file_read, file_write, browser_open, browser_extract, browser_verify, ocr_image, pdf_extract, ntfy_alert, memory_read, memory_write, skill_list, skill_create.\n\
              Invoke tools with: <tool_call>{{\"name\":\"...\",\"args\":{{...}}}}</tool_call>",
             self.config.agent_name,
-            self.browser.backend.label()
+            self.browser.backend.label(),
+            self.sandbox.kind.label()
         ));
 
         let mem_hits = self.memory.search(user_input, 5);
@@ -101,7 +98,6 @@ impl<'a> AgentEngine<'a> {
         self.run_session_turn("default", user_input)
     }
 
-    /// Runs a multi-turn agent loop within a named persistent session (cross-platform continuity).
     pub fn run_session_turn(
         &mut self,
         session_id: &str,
@@ -113,7 +109,6 @@ impl<'a> AgentEngine<'a> {
             content: system_prompt,
         }];
 
-        // Load prior turns from the session if present.
         let history = self.load_session(session_id);
         for msg in history {
             if msg.role != Role::System {
@@ -147,7 +142,9 @@ impl<'a> AgentEngine<'a> {
             let mut tool_feedback = Vec::new();
             {
                 let mut runtime = ToolRuntime {
+                    workspace_dir: &self.config.workspace_dir,
                     security: &self.security,
+                    sandbox: &self.sandbox,
                     browser: &self.browser,
                     snapshots: &self.snapshots,
                     ledger: &mut self.ledger,
@@ -222,7 +219,6 @@ impl<'a> AgentEngine<'a> {
 
     fn save_session(&self, session_id: &str, messages: &[ChatMessage]) -> Result<(), String> {
         let mut buf = String::new();
-        // Keep last 40 non-system messages for fast cross-platform resumption.
         let non_sys: Vec<&ChatMessage> = messages
             .iter()
             .filter(|m| m.role != Role::System)
@@ -244,7 +240,6 @@ impl<'a> AgentEngine<'a> {
         atomic_write(&self.session_file(session_id), buf.as_bytes())
     }
 
-    /// Exports a conversation trajectory in ShareGPT JSONL format with secret redaction.
     pub fn export_trajectory_sharegpt(
         &self,
         session_id: &str,
@@ -296,8 +291,6 @@ impl<'a> AgentEngine<'a> {
     }
 }
 
-/// Packs conversation context within `max_chars` without ever dropping the system prompt
-/// (index 0) or the most recent user message.
 pub fn pack_context_window(messages: &[ChatMessage], max_chars: usize) -> Vec<ChatMessage> {
     if messages.is_empty() {
         return Vec::new();
@@ -329,19 +322,19 @@ mod tests {
 
     #[test]
     fn agent_executes_tool_loop_snapshots_and_verifies_ledger() {
-        let dir = std::env::temp_dir().join("hostagent_engine_v2_test");
+        let dir = std::env::temp_dir().join("hostagent_engine_v5_test");
         let _ = fs::remove_dir_all(&dir);
         let cfg = AgentConfig::default_for_home(dir.clone(), dir.clone());
 
         let provider = MockProvider::new(vec![
-            r#"Writing file <tool_call>{"name":"file_write","args":{"path":"demo.txt","content":"hello hostagent"}}</tool_call>"#.to_string(),
+            r#"Writing file <tool_call>{"name":"file_write","args":{"path":"demo.txt","content":"hello hostagent v5"}}</tool_call>"#.to_string(),
             r#"Trying SSRF <tool_call>{"name":"browser_open","args":{"url":"http://169.254.169.254/latest/meta-data/"}}</tool_call>"#.to_string(),
             "Completed with full ledger audit.".to_string(),
         ]);
 
         let mut engine = AgentEngine::new(&cfg, &provider).expect("engine");
         let res = engine
-            .run_session_turn("sess-v2", "Write demo and test SSRF")
+            .run_session_turn("sess-v5", "Write demo and test SSRF")
             .expect("run");
 
         assert_eq!(res.turns_used, 3);
@@ -349,8 +342,6 @@ mod tests {
         assert!(res.tool_results[0].output.contains("snapshot="));
         assert!(!res.tool_results[1].ok);
         assert!(res.tool_results[1].output.contains("SSRF guard blocked"));
-
-        // Verify cryptographic ledger integrity across both tool calls
         assert_eq!(engine.ledger.verify_chain().expect("ledger valid"), 2);
 
         let _ = fs::remove_dir_all(&dir);

@@ -1,17 +1,13 @@
-//! Multimodal Voice (STT/TTS) & Vision Pipeline (zero external crates).
-//!
-//! - Pure-Rust RFC-4648 Base64 encoder
-//! - Strict magic-byte image validator (PNG, JPEG, WebP, GIF) with 10 MiB cap
-//! - OpenAI-compatible Vision payload builder (works with Ollama LLaVA/Qwen-VL, OpenRouter, Gemini)
-//! - Voice STT (local `whisper-cli` or OpenAI-compatible `/audio/transcriptions` via `curl`)
-//! - Voice TTS (local `piper` / OS speech binary or OpenAI-compatible `/audio/speech` via `curl`)
+//! Multimodal Voice (`whisper.cpp` + `Piper` TTS + Telegram `.ogg` voice-note pipeline)
+//! & Vision Pipeline (pure-Rust RFC-4648 Base64 + magic-byte validation).
 
-use crate::json::JsonValue;
+use crate::json::{parse_json, JsonValue};
 use crate::security::redact_secrets;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -34,7 +30,6 @@ impl ImageFormat {
     }
 }
 
-/// Detects image format strictly by magic bytes (never trusts file extension alone).
 pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some(ImageFormat::Png);
@@ -51,7 +46,6 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     None
 }
 
-/// Pure-Rust RFC-4648 standard Base64 encoder (zero crates).
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -77,7 +71,6 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// Builds an OpenAI-compatible Vision chat completion request JSON from a local image file.
 pub fn build_vision_payload(model: &str, prompt: &str, image_path: &Path) -> Result<String, String> {
     let bytes = fs::read(image_path).map_err(|e| format!("failed to read image: {}", e))?;
     if bytes.len() > MAX_IMAGE_BYTES {
@@ -119,8 +112,8 @@ pub fn build_vision_payload(model: &str, prompt: &str, image_path: &Path) -> Res
     Ok(JsonValue::Object(root).to_compact_string())
 }
 
-/// Transcribes an audio file using local `whisper-cli` (preferred offline) or remote
-/// OpenAI-compatible `/audio/transcriptions` endpoint via `curl`.
+/// Transcribes an audio file using local `whisper-cli` (`whisper.cpp`, 0 MB idle RAM) or
+/// remote OpenAI-compatible `/audio/transcriptions` via `curl`.
 pub fn transcribe_audio(
     audio_path: &Path,
     remote_base_url: Option<&str>,
@@ -130,17 +123,17 @@ pub fn transcribe_audio(
         return Err(format!("audio file not found: {}", audio_path.display()));
     }
 
-    // 1. Try local offline whisper-cli if installed.
     if let Ok(out) = Command::new("whisper-cli")
         .args(["-f", &audio_path.to_string_lossy(), "--no-timestamps"])
         .output()
     {
         if out.status.success() {
-            return Ok(redact_secrets(&String::from_utf8_lossy(&out.stdout)).trim().to_string());
+            return Ok(redact_secrets(&String::from_utf8_lossy(&out.stdout))
+                .trim()
+                .to_string());
         }
     }
 
-    // 2. Fallback to OpenAI-compatible `/audio/transcriptions` over HTTPS `curl`.
     let base = remote_base_url.ok_or_else(|| {
         "local whisper-cli not found and no remote STT endpoint configured".to_string()
     })?;
@@ -167,21 +160,104 @@ pub fn transcribe_audio(
     Ok(redact_secrets(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// Synthesizes speech using local `piper` or `espeak-ng`, or remote OpenAI `/audio/speech`.
+/// Downloads a Telegram voice note by `file_id` and transcribes it via `whisper-cli` / STT.
+pub fn transcribe_telegram_voice_note(
+    bot_token: &str,
+    file_id: &str,
+    tmp_dir: &Path,
+    remote_stt_url: Option<&str>,
+    stt_api_key: &str,
+) -> Result<String, String> {
+    if bot_token.trim().is_empty() || file_id.trim().is_empty() {
+        return Err("bot_token and file_id are required".to_string());
+    }
+    let meta_url = format!(
+        "https://api.telegram.org/bot{}/getFile?file_id={}",
+        bot_token.trim(),
+        file_id.trim()
+    );
+    let meta_out = Command::new("curl")
+        .args(["-fsS", "--max-time", "15", &meta_url])
+        .output()
+        .map_err(|e| format!("telegram getFile curl failed: {}", e))?;
+    if !meta_out.status.success() {
+        return Err("telegram getFile failed".to_string());
+    }
+    let val = parse_json(String::from_utf8_lossy(&meta_out.stdout).trim())
+        .map_err(|e| e.to_string())?;
+    let file_path = val
+        .get("result")
+        .and_then(|r| r.get("file_path"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| "telegram getFile missing result.file_path".to_string())?;
+
+    fs::create_dir_all(tmp_dir).map_err(|e| e.to_string())?;
+    let local_ogg = tmp_dir.join(format!("{}.ogg", file_id));
+    let dl_url = format!(
+        "https://api.telegram.org/file/bot{}/{}",
+        bot_token.trim(),
+        file_path
+    );
+    let dl_out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "30", "-o", &local_ogg.to_string_lossy(), &dl_url])
+        .output()
+        .map_err(|e| format!("telegram voice download failed: {}", e))?;
+    if !dl_out.status.success() {
+        return Err("telegram voice note download failed".to_string());
+    }
+
+    let text = transcribe_audio(&local_ogg, remote_stt_url, stt_api_key);
+    let _ = fs::remove_file(&local_ogg);
+    text
+}
+
+/// Synthesizes speech using local **Piper** neural TTS (preferred, via `PIPER_MODEL` env),
+/// falling back to `espeak-ng`.
 pub fn synthesize_speech(text: &str, out_wav: &Path) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err("TTS text cannot be empty".to_string());
     }
-    // Try local `espeak-ng` (common on Linux) writing directly to WAV.
+
+    // 1. Try Piper neural TTS first (`piper --model <onnx> --output_file <wav>`).
+    if let Ok(model_path) = std::env::var("PIPER_MODEL") {
+        if !model_path.trim().is_empty() {
+            if let Ok(mut child) = Command::new("piper")
+                .args([
+                    "--model",
+                    model_path.trim(),
+                    "--output_file",
+                    &out_wav.to_string_lossy(),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if let Ok(out) = child.wait_with_output() {
+                    if out.status.success() {
+                        return Ok(format!("synthesized WAV via Piper -> {}", out_wav.display()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to local `espeak-ng`.
     if let Ok(out) = Command::new("espeak-ng")
         .args(["-w", &out_wav.to_string_lossy(), text])
         .output()
     {
         if out.status.success() {
-            return Ok(format!("synthesized WAV via espeak-ng -> {}", out_wav.display()));
+            return Ok(format!(
+                "synthesized WAV via espeak-ng -> {}",
+                out_wav.display()
+            ));
         }
     }
-    Err("no local TTS binary (piper/espeak-ng) found on PATH; configure remote /audio/speech endpoint".to_string())
+    Err("no local TTS binary (`piper` with PIPER_MODEL or `espeak-ng`) found on PATH".to_string())
 }
 
 #[cfg(test)]
@@ -199,7 +275,7 @@ mod tests {
 
     #[test]
     fn vision_payload_validates_magic_bytes() {
-        let dir = std::env::temp_dir().join("hostagent_vision_test");
+        let dir = std::env::temp_dir().join("hostagent_vision_v5_test");
         let _ = fs::create_dir_all(&dir);
         let png = dir.join("tiny.png");
         fs::write(&png, &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]).unwrap();

@@ -1,4 +1,4 @@
-//! HostAgent v4.0.0 ("Ultra Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
+//! HostAgent v5.0.0 ("Omni Edition") CLI — Pure Rust autonomous AI agent by HOST (ViBAAN / xvibaan).
 
 use host_agent::agent::AgentEngine;
 use host_agent::bots::{native_bots_status, run_telegram_polling_bot};
@@ -10,18 +10,26 @@ use host_agent::community_catalog::{
 use host_agent::config::AgentConfig;
 use host_agent::cron::{CronScheduler, CronTime};
 use host_agent::desktop::serve_desktop_ui;
+use host_agent::docs_ocr::{extract_pdf_text, ocr_image, ocr_pdf_tools_status};
 use host_agent::evolve::{evaluate_candidate, HoldoutCase};
 use host_agent::gateway::serve_webhook_gateway;
+use host_agent::image_gen::{call_sd_server, ImageGenRequest};
+use host_agent::infra::{
+    build_tunnel_command, run_watchdog_check, send_ntfy_alert, tunnel_tools_status,
+};
 use host_agent::integrations::builtin_integrations;
 use host_agent::ledger::EvidenceLedger;
+use host_agent::mcp::{default_mcp_presets, McpRegistry};
 use host_agent::memory::MemoryStore;
 use host_agent::multimodal::{build_vision_payload, synthesize_speech, transcribe_audio};
 use host_agent::plugins::PluginCatalog;
 use host_agent::provider::{FailoverRouter, LlmProvider, MockProvider, OpenAiCompatProvider};
 use host_agent::rl_batch::{run_batch_with_checkpoint, BatchTask};
+use host_agent::sandbox::OsSandbox;
 use host_agent::security::{Decision, SecurityGate};
 use host_agent::skills::SkillRegistry;
 use host_agent::snapshot::SnapshotGuard;
+use host_agent::vector_rag::{local_embed, VectorStore, DEFAULT_EMBED_DIM};
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -44,6 +52,14 @@ fn main() {
         "browser" => cmd_browser(&args[1..]),
         "community" => cmd_community(&cfg, &args[1..]),
         "bots" => cmd_bots(&cfg, &args[1..]),
+        "rag" => cmd_rag(&cfg, &args[1..]),
+        "imagine" => cmd_imagine(&args[1..]),
+        "ntfy" => cmd_ntfy(&args[1..]),
+        "tunnel" => cmd_tunnel(&args[1..]),
+        "watchdog" => cmd_watchdog(&args[1..]),
+        "mcp" => cmd_mcp(&cfg, &args[1..]),
+        "ocr" => cmd_ocr(&cfg, &args[1..]),
+        "pdf" => cmd_pdf(&cfg, &args[1..]),
         "voice" => cmd_voice(&cfg, &args[1..]),
         "vision" => cmd_vision(&cfg, &args[1..]),
         "integrations" => cmd_integrations(),
@@ -70,28 +86,25 @@ fn main() {
 
 fn print_help() {
     println!(
-        "HostAgent v4.0.0 (Ultra Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
+        "HostAgent v5.0.0 (Omni Edition) — Pure Rust Autonomous AI Agent by HOST (ViBAAN)\n\
          License: HOST Custom License v1.0 | Browsers: xvibaan/hostnavik + Playwright\n\n\
          USAGE:\n\
-           hostagent doctor\n\
-           hostagent setup\n\
-           hostagent desktop [--bind 127.0.0.1:8788] [--offline]\n\
+           hostagent doctor | setup | desktop [--bind 127.0.0.1:8788] [--offline]\n\
            hostagent chat [-q <prompt>] [--session <id>] [--offline]\n\
-           hostagent browser <status | [--engine hostnavik|playwright|auto] <open|extract|screenshot|pdf|verify> <url>>\n\
-           hostagent community <search [query] | info <id> | install <id> | add-source <name> <https_url> | sources>\n\
-           hostagent bots <status | run telegram [--allow <id1,id2>] [--offline]>\n\
-           hostagent voice <stt <audio_file> | tts <text> <out.wav>>\n\
-           hostagent vision <image_file> <prompt>\n\
-           hostagent integrations\n\
-           hostagent batch demo\n\
-           hostagent security-check <command>\n\
-           hostagent ledger <verify|count>\n\
-           hostagent snapshot <list|rollback <id>>\n\
-           hostagent plugins <list|verify|revoke <id>>\n\
-           hostagent evolve demo\n\
-           hostagent memory <list|add|search|delete> ...\n\
-           hostagent skills <list|create|search|revoke> ...\n\
-           hostagent cron <list|add|check> ...\n\
+           hostagent browser <status | [--engine hostnavik|playwright|auto] <action> <url>>\n\
+           hostagent rag <add <id> <text> | search <query> | schema>\n\
+           hostagent imagine <prompt> [--server http://127.0.0.1:7860]\n\
+           hostagent ntfy <topic> <message> [--server https://ntfy.sh]\n\
+           hostagent tunnel <status | plan <tailscale|cloudflared> [port]>\n\
+           hostagent watchdog [--min-ram-mb 512] [--url <health_url>]\n\
+           hostagent mcp <init-presets | list>\n\
+           hostagent ocr <image_path> [lang]  |  hostagent pdf <pdf_path>\n\
+           hostagent community <search [q] | info <id> | install <id> | add-source <n> <url>>\n\
+           hostagent bots <status | run telegram [--allow ids] [--offline]>\n\
+           hostagent voice <stt <audio> | tts <text> <out.wav>>  |  vision <img_path> <prompt>\n\
+           hostagent security-check <cmd> | ledger verify | snapshot <list|rollback>\n\
+           hostagent plugins <list|verify|revoke> | evolve demo | batch demo\n\
+           hostagent memory <list|add|search|delete> | skills <list|create|revoke> | cron <list|add|check>\n\
            hostagent gateway [--bind 127.0.0.1:8787] [--offline]"
     );
 }
@@ -113,18 +126,27 @@ fn build_live_router(cfg: &AgentConfig) -> FailoverRouter {
 }
 
 fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
-    println!("=== HostAgent v4.0.0 Ultra Doctor ===");
+    println!("=== HostAgent v5.0.0 Omni Doctor ===");
     println!("Agent Name        : {}", cfg.agent_name);
-    println!("Home Dir          : {}", cfg.home_dir.display());
     println!("Primary Provider  : {} ({})", cfg.provider_base_url, cfg.model);
-    println!("Fallback          : {} ({})", cfg.fallback_base_url, cfg.fallback_model);
     println!("Active Browser    : {}", BrowserEngine::discover().backend.label());
+    println!("OS Shell Sandbox  : {}", OsSandbox::discover(cfg.allow_network_commands, false).kind.label());
     println!("Community Catalog : {} curated plugins (12 categories)", catalog_count());
     println!("Native Bots       : 5 runtimes (Telegram, Discord, Slack, WhatsApp, Signal)");
     println!("Desktop UI        : built-in (`hostagent desktop --bind 127.0.0.1:8788`)");
     println!("Telemetry         : {} (enforced off)", cfg.telemetry_enabled);
 
+    let wd = run_watchdog_check(512, None);
+    if let Some(ram) = wd.ram {
+        println!(
+            "System RAM        : {} MB free / {} MB total (low_ram={})",
+            ram.available_mb, ram.total_mb, wd.low_ram_alert
+        );
+    }
+
     let mem = MemoryStore::open(cfg.memory_path())?;
+    let vecs = VectorStore::open(cfg.home_dir.join("vectors").join("index.jsonl"))?;
+    let mcp = McpRegistry::open(cfg.home_dir.join("mcp").join("servers.jsonl"))?;
     let skills = SkillRegistry::load(cfg.skills_dir())?;
     let cron = CronScheduler::open(cfg.cron_path())?;
     let ledger = EvidenceLedger::open(cfg.ledger_path())?;
@@ -132,9 +154,9 @@ fn cmd_doctor(cfg: &AgentConfig) -> Result<(), String> {
     let plugins = PluginCatalog::load(cfg.plugins_dir())?;
     let plugins_ok = plugins.verify_all()?;
 
-    println!("Memory Notes      : {}", mem.list().len());
-    println!("Installed Skills  : {}", skills.list().len());
-    println!("Cron Jobs         : {}", cron.list().len());
+    println!("Memory / Vectors  : {} notes | {} RAG vectors", mem.list().len(), vecs.len());
+    println!("MCP Servers       : {}/6 registered", mcp.list().len());
+    println!("Skills / Cron     : {} skills | {} cron jobs", skills.list().len(), cron.list().len());
     println!("Evidence Ledger   : VERIFIED ({} entries)", ledger_ok);
     println!("Pinned Plugins    : VERIFIED ({} installed)", plugins_ok);
 
@@ -156,12 +178,155 @@ fn cmd_setup(cfg: &AgentConfig) -> Result<(), String> {
     let cfg_path = cfg.home_dir.join("config.toml");
     cfg.save_to_file(&cfg_path)?;
     let _ = MemoryStore::open(cfg.memory_path())?;
+    let _ = VectorStore::open(cfg.home_dir.join("vectors").join("index.jsonl"))?;
+    let _ = McpRegistry::open(cfg.home_dir.join("mcp").join("servers.jsonl"))?;
     let _ = SkillRegistry::load(cfg.skills_dir())?;
     let _ = CronScheduler::open(cfg.cron_path())?;
     let _ = EvidenceLedger::open(cfg.ledger_path())?;
     let _ = SnapshotGuard::new(cfg.snapshots_dir())?;
     let _ = PluginCatalog::load(cfg.plugins_dir())?;
-    println!("Initialized HostAgent v4.0.0 Ultra at {}", cfg_path.display());
+    println!("Initialized HostAgent v5.0.0 Omni at {}", cfg_path.display());
+    Ok(())
+}
+
+fn cmd_rag(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let mut store = VectorStore::open(cfg.home_dir.join("vectors").join("index.jsonl"))?;
+    match args.first().map(|s| s.as_str()) {
+        Some("add") => {
+            if args.len() < 3 {
+                return Err("usage: hostagent rag add <id> <text>".to_string());
+            }
+            let v = local_embed(&args[2], DEFAULT_EMBED_DIM);
+            store.upsert(&args[1], "cli", &args[2], v)?;
+            println!("Indexed RAG vector '{}' (total={})", args[1], store.len());
+            Ok(())
+        }
+        Some("search") => {
+            let q = args.get(1).ok_or("usage: hostagent rag search <query>")?;
+            let qv = local_embed(q, DEFAULT_EMBED_DIM);
+            for h in store.search(&qv, 5) {
+                println!("- [{}] score={:.3} : {}", h.id, h.score, h.text);
+            }
+            Ok(())
+        }
+        Some("schema") => {
+            println!("{}", VectorStore::sqlite_vec_schema(1024));
+            Ok(())
+        }
+        _ => Err("usage: hostagent rag <add <id> <text> | search <query> | schema>".to_string()),
+    }
+}
+
+fn cmd_imagine(args: &[String]) -> Result<(), String> {
+    let prompt = args.first().ok_or("usage: hostagent imagine <prompt> [--server http://127.0.0.1:7860]")?;
+    let server = args
+        .windows(2)
+        .find(|w| w[0] == "--server")
+        .map(|w| w[1].as_str())
+        .unwrap_or("http://127.0.0.1:7860");
+    let req = ImageGenRequest::new(prompt);
+    let out = call_sd_server(server, &req, None)?;
+    println!("{}", out);
+    Ok(())
+}
+
+fn cmd_ntfy(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("usage: hostagent ntfy <topic> <message> [--server https://ntfy.sh]".to_string());
+    }
+    let server = args
+        .windows(2)
+        .find(|w| w[0] == "--server")
+        .map(|w| w[1].as_str())
+        .unwrap_or("https://ntfy.sh");
+    let out = send_ntfy_alert(server, &args[0], "HostAgent Alert", &args[1], "high")?;
+    println!("{}", out);
+    Ok(())
+}
+
+fn cmd_tunnel(args: &[String]) -> Result<(), String> {
+    match args.first().map(|s| s.as_str()) {
+        Some("status") | None => {
+            for (name, installed) in tunnel_tools_status() {
+                println!("- {:12}: {}", name, if installed { "INSTALLED" } else { "NOT FOUND" });
+            }
+            Ok(())
+        }
+        Some("plan") => {
+            let prov = args.get(1).map(|s| s.as_str()).unwrap_or("tailscale");
+            let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(8788);
+            let (bin, argv) = build_tunnel_command(prov, port)?;
+            println!("Command: {} {}", bin, argv.join(" "));
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown tunnel subcommand '{}'", other)),
+    }
+}
+
+fn cmd_watchdog(args: &[String]) -> Result<(), String> {
+    let min_ram: u64 = args
+        .windows(2)
+        .find(|w| w[0] == "--min-ram-mb")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(512);
+    let url = args
+        .windows(2)
+        .find(|w| w[0] == "--url")
+        .map(|w| w[1].as_str());
+    let rep = run_watchdog_check(min_ram, url);
+    if let Some(r) = rep.ram {
+        println!(
+            "RAM: {} MB available / {} MB total (threshold={} MB, alert={})",
+            r.available_mb, r.total_mb, rep.threshold_mb, rep.low_ram_alert
+        );
+    } else {
+        println!("RAM: /proc/meminfo unavailable on this OS");
+    }
+    if let Some(ok) = rep.endpoint_ok {
+        println!("Endpoint health: {}", if ok { "UP" } else { "DOWN" });
+    }
+    Ok(())
+}
+
+fn cmd_mcp(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let mut reg = McpRegistry::open(cfg.home_dir.join("mcp").join("servers.jsonl"))?;
+    match args.first().map(|s| s.as_str()) {
+        Some("init-presets") => {
+            for p in default_mcp_presets() {
+                reg.register(p)?;
+            }
+            println!("Initialized {} MCP server presets (hostnavik, filesystem, github, fetch, sqlite).", reg.list().len());
+            Ok(())
+        }
+        Some("list") | None => {
+            for s in reg.list() {
+                println!("- {} ({:?})", s.name, s.transport);
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown mcp subcommand '{}'", other)),
+    }
+}
+
+fn cmd_ocr(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "status" {
+        for (name, ok) in ocr_pdf_tools_status() {
+            println!("- {:10}: {}", name, if ok { "READY" } else { "NOT INSTALLED" });
+        }
+        return Ok(());
+    }
+    let gate = SecurityGate::new(cfg.workspace_dir.clone());
+    let lang = args.get(1).map(|s| s.as_str()).unwrap_or("eng");
+    let text = ocr_image(&gate, &args[0], lang)?;
+    println!("{}", text);
+    Ok(())
+}
+
+fn cmd_pdf(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("usage: hostagent pdf <pdf_path>")?;
+    let gate = SecurityGate::new(cfg.workspace_dir.clone());
+    let text = extract_pdf_text(&gate, path)?;
+    println!("{}", text);
     Ok(())
 }
 
@@ -230,7 +395,7 @@ fn cmd_community(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
 fn cmd_bots(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
         Some("status") | None => {
-            println!("=== HostAgent v4.0 Native Bots ===");
+            println!("=== HostAgent v5.0 Native Bots ===");
             for (name, env_var, ready) in native_bots_status() {
                 println!(
                     "- {:10} : {} ({})",
@@ -313,7 +478,7 @@ fn cmd_vision(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_integrations() -> Result<(), String> {
-    println!("=== Built-in HostAgent v4.0 First-Party Integrations ===");
+    println!("=== Built-in HostAgent v5.0 First-Party Integrations ===");
     for (id, desc) in builtin_integrations() {
         println!("- {:16} : {}", id, desc);
     }
@@ -368,7 +533,7 @@ fn cmd_security_check(cfg: &AgentConfig, args: &[String]) -> Result<(), String> 
 
 fn cmd_browser(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args[0] == "status" {
-        println!("=== HostAgent v4.0 Browser Engines ===");
+        println!("=== HostAgent v5.0 Browser Engines ===");
         for (name, st) in BrowserEngine::all_engines_status() {
             println!("- {:12}: {}", name, st);
         }
@@ -506,7 +671,7 @@ fn cmd_chat(cfg: &AgentConfig, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    println!("HostAgent v4.0 Ultra REPL [session={}] (type 'exit' to quit)", session);
+    println!("HostAgent v5.0 Omni REPL [session={}] (type 'exit' to quit)", session);
     let stdin = io::stdin();
     loop {
         print!("you> ");

@@ -1,23 +1,31 @@
-# HostAgent v4.0.0 — Ultra Edition (by HOST / ViBAAN)
+# HostAgent v5.0.0 — Omni Edition (by HOST / ViBAAN)
 
 Clean-room, zero-dependency (`std`-only), fail-closed autonomous AI agent in pure Rust — **HOST Custom License v1.0**.
 
-## What's New in v4.0.0 Ultra Edition
-- **120+ Community Plugin Catalog & Third-Party Registry (`src/community_catalog.rs`)**: 120 curated plugins across 12 categories (`devops`, `messaging`, `browser`, `security`, `smarthome`, `media`, `finance`, `productivity`, `ai`, `automation`, `cloud`, `data`) with one-command SHA-256 pinned install (`hostagent community install <id>`) and HTTPS-only third-party community index support (`hostagent community add-source <name> <https_url>`).
-- **Dual Browser Engine — `xvibaan/hostnavik` + Playwright (`src/browser.rs`)**: Auto-routes to **HostNavik** (MCP JSON-RPC / CLI) first, **Playwright** (`playwright` / `npx playwright` for Chromium/Firefox/WebKit screenshots, PDFs, automation) second, and SSRF-hardened `curl` third — or pick explicitly with `--engine hostnavik|playwright|auto`.
-- **Native Multi-Platform Bots (`src/bots.rs`)**: Native Telegram `getUpdates` long-polling runner, Discord, Slack Events API (`url_verification` + loop-safe message handling), WhatsApp (Evolution API / Baileys), and Signal (`signal-cli`) with fail-closed sender allowlisting and persistent cross-platform sessions.
-- **Full v3.0 Apex Stack Included**: Built-in Obsidian Dark Desktop UI (`hostagent desktop`), Voice STT/TTS + Vision multimodal pipeline, crash-resumable parallel RL/DPO batch engine, SHA-256 hash-chained `EvidenceLedger`, pre-write `SnapshotGuard` rollback, `SecurityGate` (`Allow`/`Hold`/`Block`, bounded normalization closure, zero parser differential), zero-dep HTTPS `FailoverRouter`, zero-regression `evolve` evaluator, and 5-field cron.
+## All 11 P0 / P1 / P2 Add-Ons Integrated
+- **P0 `sd-server` / `stable-diffusion.cpp` (`src/image_gen.rs`)**: On-demand `txt2img` & `img2img` (`0 MB` idle RAM).
+- **P0 Embedding Server (`Qwen3-Embedding-0.6B`) + Vector Store (`sqlite-vec`) (`src/vector_rag.rs`)**: OpenAI-compat `/v1/embeddings` client, pure-Rust cosine RAG index, document chunker, and `sqlite-vec` (`vec0`) DDL.
+- **P0 `ntfy` Phone Alerts (`src/infra.rs`)**: High-priority phone push alerts (`ntfy.sh` or self-hosted).
+- **P0 `Tailscale` / `cloudflared` (`src/infra.rs`)**: Zero-port-expose secure tunnel launcher (`tailscale serve`, `cloudflared tunnel`).
+- **P0 `Firejail` / `bwrap` Sandbox (`src/sandbox.rs`)**: OS-level namespace & network isolation wrapping `SecurityGate::ValidatedCommand`.
+- **P1 `whisper.cpp` + `Piper` TTS (`src/multimodal.rs`)**: Offline `whisper-cli`, neural `piper` TTS (`PIPER_MODEL`), and Telegram `.ogg` voice-note auto-transcription.
+- **P1 `mem0` / `OpenMemory` / `ContextLattice` (`src/vector_rag.rs`)**: Long-term semantic memory HTTP bridge alongside local atomic memory.
+- **P1 MCP Client Manager (`src/mcp.rs`)**: Up to 6 bounded Stdio/HTTP MCP servers with presets for `hostnavik`, `filesystem`, `github`, `fetch`, and `sqlite`.
+- **P2 OCR + PDF Tools (`src/docs_ocr.rs`)**: Workspace-confined `tesseract` OCR & `pdftotext` extraction.
+- **P2 Uptime / Health Monitor + Free-RAM Watchdog (`src/infra.rs`)**: Reads `/proc/meminfo` and triggers low-RAM / service-down alerts.
+- **Plus Full v4.0 Ultra Stack**: `xvibaan/hostnavik` + Playwright dual browser, 120-plugin community catalog + HTTPS third-party marketplace, 5 native bots, Obsidian Dark Desktop UI, SHA-256 `EvidenceLedger`, `SnapshotGuard`, `FailoverRouter`, and RL/DPO batch engine.
 
-## Quick Commands
+## Build & Verify
 ```bash
 RUSTFLAGS="-D warnings" cargo test
 RUSTFLAGS="-D warnings" cargo build --release
 ./target/release/hostagent doctor
-./target/release/hostagent browser status
-./target/release/hostagent community search playwright
-./target/release/hostagent community install playwright-chromium
-./target/release/hostagent bots status
-./target/release/hostagent desktop --bind 127.0.0.1:8788 --offline
+./target/release/hostagent mcp init-presets
+./target/release/hostagent rag add n1 "HostAgent v5 Omni Edition"
+./target/release/hostagent rag search "Omni Edition"
+./target/release/hostagent watchdog --min-ram-mb 512
+./target/release/hostagent tunnel status
+./target/release/hostagent ocr status
 ```
 
 ## License
